@@ -24,7 +24,8 @@ from app.db.site_oper import SiteOper
 from app.db import SessionFactory
 from app.db.models.transferhistory import TransferHistory
 from app.modules.qbittorrent import QbittorrentModule
-from .smart_guard import (Guard, exclusive, resolution, rule_matches, identity,
+# Importing .identity binds a module on this package; never use that name for a function.
+from .smart_guard import (Guard, exclusive, resolution, rule_matches, identity as media_dedupe_identity,
                           media_identity, identity_kwargs, transfer_identity_filters)
 from .preflight import (actual_episodes, hash_exists, looks_like_torrent,
                         torrent_payload_diagnostic, disc_format_reason, DeferCache)
@@ -203,7 +204,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.14"
+    plugin_version = "0.8.15"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -906,7 +907,7 @@ class RssSubscribeSmart(_PluginBase):
 
         def media_exists_cached(mediainfo):
             key = (getattr(mediainfo, 'type', None).value if getattr(mediainfo, 'type', None) else None,
-                   identity(mediainfo), getattr(mediainfo, 'year', None))
+                   media_dedupe_identity(mediainfo), getattr(mediainfo, 'year', None))
             if key not in existing_cache:
                 existing_cache[key] = self.chain.media_exists(mediainfo=mediainfo)
             else:
@@ -914,7 +915,7 @@ class RssSubscribeSmart(_PluginBase):
             return existing_cache[key]
 
         def subscription_exists_cached(mediainfo, meta):
-            key = (identity(mediainfo), getattr(meta, 'begin_season', None))
+            key = (media_dedupe_identity(mediainfo), getattr(meta, 'begin_season', None))
             if key not in subscription_cache:
                 subscription_cache[key] = subscribechain.exists(mediainfo=mediainfo, meta=meta)
             else:
@@ -1021,7 +1022,7 @@ class RssSubscribeSmart(_PluginBase):
                     if not mediainfo:
                         logger.warn(f'RSS_IDENTITY_DEFER {title}: 未识别到媒体信息')
                         continue
-                    if not identity(mediainfo):
+                    if not media_dedupe_identity(mediainfo):
                         logger.warning(f'RSS_IDENTITY_DEFER {title}: 缺少完整媒体来源和ID')
                         continue
                     if mediainfo.type == MediaType.TV and media_identity(mediainfo)[0] == 'themoviedb':
@@ -1151,7 +1152,7 @@ class RssSubscribeSmart(_PluginBase):
                         # batch. Once one submission succeeds, defer later releases;
                         # Guard still decides quality across prior/live state.
                         if mediainfo.type == MediaType.MOVIE:
-                            movie_key = (identity(mediainfo), getattr(mediainfo, 'year', None))
+                            movie_key = (media_dedupe_identity(mediainfo), getattr(mediainfo, 'year', None))
                             if movie_key in submitted_movie_keys:
                                 logger.info(f"RSS_ROUND_MOVIE_DEDUPE {mediainfo.title_year}: 本轮已提交其他版本")
                                 continue
@@ -1215,7 +1216,7 @@ class RssSubscribeSmart(_PluginBase):
                                 if not real_episodes:
                                     logger.info(f"RSS_PREFLIGHT_SKIP {mediainfo.title_year}: 种子不包含目标集")
                                     continue
-                                tv_key = (identity(mediainfo), meta.begin_season)
+                                tv_key = (media_dedupe_identity(mediainfo), meta.begin_season)
                                 real_episodes -= submitted_tv_episodes.get(tv_key, set())
                                 if not real_episodes:
                                     logger.info(f"RSS_ROUND_TV_DEDUPE {mediainfo.title_year}: 本轮目标集已提交")
@@ -1246,7 +1247,7 @@ class RssSubscribeSmart(_PluginBase):
                                 download_episodes = set(real_episodes or [])
                             tv_key = None
                             if mediainfo.type == MediaType.TV:
-                                tv_key = (identity(mediainfo), meta.begin_season)
+                                tv_key = (media_dedupe_identity(mediainfo), meta.begin_season)
                                 logger.info(
                                     f"RSS_FILE_SELECT_PLAN {mediainfo.title_year}: "
                                     f"目标集={sorted(download_episodes or [])}; "
