@@ -484,6 +484,7 @@ class PluginFlowTests(unittest.TestCase):
         logger.warning = warning
         server = N(get_torrents=lambda: (self.tasks, False))
         self.namespace = {
+            'list_download_history': None,
             'datetime': datetime, 're': re, 'Guard': Guard, 'resolution': resolution,
             'copy': copy, 'match_site': match_site, 'snapshot_sites': snapshot_sites,
             'SiteOper': lambda: N(list=self.site_list),

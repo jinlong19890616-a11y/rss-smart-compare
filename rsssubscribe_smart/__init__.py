@@ -10,6 +10,12 @@ import pytz
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
+try:
+    from app.sdk.queries import list_download_history, MAX_QUERY_PAGE_SIZE
+except ImportError:
+    list_download_history, MAX_QUERY_PAGE_SIZE = None, 100
+from .native_download import NativeRound
+
 from app import schemas
 from app.chain.download import DownloadChain
 from app.chain.subscribe import SubscribeChain
@@ -197,7 +203,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.13"
+    plugin_version = "0.8.14"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -563,7 +569,7 @@ class RssSubscribeSmart(_PluginBase):
                     {
                         'component': 'VRow', 'content': [
                             {'component': 'VCol', 'props': {'cols': 12, 'md': 6}, 'content': [{
-                                'component': 'VSelect', 'props': {'model': 'max_versions', 'label': '同一集/同一电影最多下载几个版本', 'items': [
+                                'component': 'VSelect', 'props': {'model': 'max_versions', 'label': 'V2旧流程版本上限（V3原生流程仅补缺，不洗版）', 'items': [
                                     {'title': '不限（0，同轮择优，后续允许可靠升级）', 'value': 0},
                                     {'title': '1 个（只下最大的，不洗版）', 'value': 1},
                                     {'title': '2 个（允许更大/4K 资源洗版）', 'value': 2}
@@ -862,6 +868,8 @@ class RssSubscribeSmart(_PluginBase):
                 logger.warning("RSS_SITE_CONFIG_DEFER 站点信息读取失败，本轮保留原有下载行为")
         downloadchain = DownloadChain()
         subscribechain = SubscribeChain()
+        native = (NativeRound(downloadchain, list_download_history, MAX_QUERY_PAGE_SIZE,
+                              MediaType, logger) if list_download_history is not None else None)
         # Process-local caches: they live for this RSS round only and are
         # intentionally discarded on restart so live qBittorrent/Emby state is
         # not treated as permanent truth.
@@ -922,12 +930,14 @@ class RssSubscribeSmart(_PluginBase):
             try:
                 results = RssHelper().parse(url, proxy=self._proxy)
                 if not results:
-                    logger.warning("RSS_FETCH_DEFER 某个RSS为空或读取失败，本轮暂缓，避免漏掉更高分辨率")
-                    return
+                    logger.warning("RSS_FETCH_DEFER 某个RSS为空或读取失败，跳过该源，继续处理其他RSS")
+                    continue
                 batch.extend(dict(result, _source_feed_url=url) for result in results)
             except Exception:
-                logger.error("RSS_FETCH_DEFER 某个RSS读取失败，本轮不择优下载")
-                return
+                logger.error("RSS_FETCH_DEFER 某个RSS读取失败，继续处理其他RSS")
+                continue
+        if not batch:
+            return
         if download_mode:
             # Pick the best release first: resolution, then size as a tie-break.
             # Sorting only by resolution left equal-resolution releases in RSS
@@ -963,7 +973,7 @@ class RssSubscribeSmart(_PluginBase):
                     # A broken link or an unmappable torrent cannot improve on a
                     # later poll; skip it during the backoff window instead of
                     # re-fetching the same error page every refresh.
-                    if defer_cache.is_deferred(defer_key):
+                    if native is None and defer_cache.is_deferred(defer_key):
                         logger.info(f"RSS_DEFER_BACKOFF {title}: 该资源此前发生确定性失败，冷却中跳过")
                         continue
                     # Do not use a time-based resource cooldown here.  Current
@@ -1042,7 +1052,7 @@ class RssSubscribeSmart(_PluginBase):
                             continue
                         mediainfo = review.media
                         apply_review(meta, review)
-                    if is_ambiguous_english_title(title, mediainfo, meta):
+                    if native is None and is_ambiguous_english_title(title, mediainfo, meta):
                         logger.warning(f'RSS_IDENTITY_AMBIGUOUS {title}: 英文标题歧义且未通过年份校验，延后处理')
                         continue
                     media_rule_resolution = self._tv_min_resolution if mediainfo.type == MediaType.TV else self._movie_min_resolution
@@ -1099,8 +1109,44 @@ class RssSubscribeSmart(_PluginBase):
                             # 电影已存在
                             logger.info(f'{mediainfo.title_year} 己存在')
                             continue
-                    # 下载或订阅
-                    if download_mode:
+                    # V3 follows the host's native selection and submission contract.
+                    # Keep the shared lock across instances, not a direct qB client gate.
+                    if download_mode and native is not None:
+                        with exclusive(settings.PLUGIN_DATA_PATH):
+                            payload = native.fetch(torrentinfo, result.get('_source_feed_url', ''))
+                            if payload is None:
+                                continue
+                            torrent_content, torrent_files, torrent_hash = payload
+                            if (mediainfo.type == MediaType.TV
+                                    and media_identity(mediainfo)[0] == 'themoviedb'):
+                                try:
+                                    evidence_episodes = actual_episodes(torrent_files, meta.begin_season)
+                                except (ValueError, TypeError):
+                                    evidence_episodes = None
+                                if evidence_episodes:
+                                    review = reviewer.review(
+                                        mediainfo, names=[meta.name, getattr(mediainfo, 'original_title', None),
+                                                          getattr(mediainfo, 'title', None)],
+                                        season=meta.begin_season, episodes=evidence_episodes,
+                                        description=description, query_title=title)
+                                    if review.blocked:
+                                        continue
+                                    mediainfo = review.media
+                                    apply_review(meta, review)
+                            if self._filter:
+                                filtered = self.chain.filter_torrents(
+                                    rule_groups=filter_groups, torrent_list=[torrentinfo], mediainfo=mediainfo)
+                                if not filtered:
+                                    logger.info('RSS_RULE_SKIP 不匹配用户配置的过滤规则')
+                                    continue
+                            if self._action == 'download_subscribe' and mediainfo.type == MediaType.TV:
+                                ensure_subscription(subscribechain, mediainfo, meta, logger)
+                            if not native.submit(mediainfo, meta, torrentinfo,
+                                                 media_exists_cached(mediainfo),
+                                                 torrent_content, torrent_files, self._save_path,
+                                                 torrent_hash=torrent_hash):
+                                continue
+                    elif download_mode:
                         # A movie can appear in several RSS feeds/releases in one
                         # batch. Once one submission succeeds, defer later releases;
                         # Guard still decides quality across prior/live state.
