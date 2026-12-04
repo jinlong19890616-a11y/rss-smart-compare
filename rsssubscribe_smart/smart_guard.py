@@ -82,10 +82,59 @@ def rule_matches(text, minimum_resolution=0, subtitle_mode='any'):
     return True, ''
 
 
+def media_identity(media):
+    """V3 primary identity wins over auxiliary IDs; V2 falls back to TMDB."""
+    source = getattr(media, 'media_source', None)
+    source = getattr(source, 'value', source)
+    mid = getattr(media, 'media_id', None)
+    if source or mid:
+        if not source or mid in (None, '', 0, '0'):
+            return None
+        return str(source), str(mid).strip()
+    mid = getattr(media, 'tmdb_id', None) or getattr(media, 'tmdbid', None)
+    return ('themoviedb', str(mid)) if mid else None
+
+
 def identity(media):
-    mid = getattr(media, 'tmdb_id', None)
-    kind = getattr(getattr(media, 'type', None), 'value', None)
-    return (kind, int(mid)) if mid and kind in {'电影', '电视剧'} else None
+    pair = media_identity(media)
+    kind = getattr(media, 'type', None)
+    kind = getattr(kind, 'value', kind)
+    if not pair or kind not in {'电影', '电视剧'}:
+        return None
+    # Keep existing TMDB pending keys compatible across the upgrade.
+    if pair[0] == 'themoviedb':
+        try:
+            return kind, int(pair[1])
+        except (TypeError, ValueError):
+            return None
+    return kind, pair[0] + ':' + pair[1]
+
+
+def identity_kwargs(method, media):
+    """Select a signature before calling; never retry a mutating call on TypeError."""
+    from inspect import signature
+    pair = media_identity(media)
+    if not pair:
+        raise ValueError('缺少完整媒体来源和ID')
+    params = signature(method).parameters
+    if 'media_source' in params and 'media_id' in params:
+        from app.schemas.types import MediaSource
+        return {'media_source': MediaSource(pair[0]), 'media_id': pair[1]}
+    if pair[0] != 'themoviedb':
+        raise ValueError('旧版接口不支持该媒体来源')
+    return {'tmdbid': int(pair[1])}
+
+
+def transfer_identity_filters(model, ident):
+    """Use both V3 source and native ID, never compare IDs across providers."""
+    if hasattr(model, 'media_source') and hasattr(model, 'media_id'):
+        value = ident[1]
+        source, mid = (str(value).split(':', 1) if isinstance(value, str) and ':' in value
+                       else ('themoviedb', str(value)))
+        return (model.media_source == source, model.media_id == mid)
+    if not isinstance(ident[1], int):
+        raise ValueError('旧版历史表不支持该媒体来源')
+    return (model.tmdbid == ident[1],)
 
 
 def explicit_pairs(text):
@@ -262,7 +311,7 @@ class Guard:
                 if 'MOVIEPILOT' in (torrent.get('tags') or ''):
                     raise RuntimeError('下载任务尚无媒体历史映射，延后处理')
                 continue
-            if (row.type, row.tmdbid) != ident:
+            if identity(row) != ident:
                 continue
             if getattr(row, 'downloader', None) and row.downloader != name:
                 continue

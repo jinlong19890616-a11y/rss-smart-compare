@@ -18,7 +18,8 @@ from app.db.site_oper import SiteOper
 from app.db import SessionFactory
 from app.db.models.transferhistory import TransferHistory
 from app.modules.qbittorrent import QbittorrentModule
-from .smart_guard import Guard, exclusive, resolution, rule_matches
+from .smart_guard import (Guard, exclusive, resolution, rule_matches, identity,
+                          media_identity, identity_kwargs, transfer_identity_filters)
 from .preflight import (actual_episodes, hash_exists, looks_like_torrent,
                         torrent_payload_diagnostic, disc_format_reason, DeferCache)
 from torrentool.api import Torrent
@@ -119,7 +120,8 @@ def force_recognize_by_id(chain, tmdb_id: int, source_title: str):
     """
     forced_meta = MetaInfo(title=source_title or "")
     return chain.recognize_media(meta=forced_meta, mtype=MediaType.TV,
-                                 tmdbid=int(tmdb_id), cache=True)
+                                 cache=True, **identity_kwargs(chain.recognize_media,
+                                     type('TmdbIdentity', (), {'tmdb_id': int(tmdb_id)})()))
 
 
 def _has_cjk(text: str) -> bool:
@@ -179,7 +181,7 @@ def verified_transfer_candidates(ident, season):
         if db.bind.dialect.name == "postgresql":
             db.connection().exec_driver_sql("SET TRANSACTION READ ONLY")
         query = db.query(TransferHistory).filter(
-            TransferHistory.type == ident[0], TransferHistory.tmdbid == ident[1],
+            TransferHistory.type == ident[0], *transfer_identity_filters(TransferHistory, ident),
             TransferHistory.status.is_(True))
         if season is not None:
             query = query.filter(TransferHistory.seasons == f"S{season:02d}")
@@ -195,7 +197,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.12"
+    plugin_version = "0.8.13"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -896,7 +898,7 @@ class RssSubscribeSmart(_PluginBase):
 
         def media_exists_cached(mediainfo):
             key = (getattr(mediainfo, 'type', None).value if getattr(mediainfo, 'type', None) else None,
-                   getattr(mediainfo, 'tmdb_id', None), getattr(mediainfo, 'year', None))
+                   identity(mediainfo), getattr(mediainfo, 'year', None))
             if key not in existing_cache:
                 existing_cache[key] = self.chain.media_exists(mediainfo=mediainfo)
             else:
@@ -904,7 +906,7 @@ class RssSubscribeSmart(_PluginBase):
             return existing_cache[key]
 
         def subscription_exists_cached(mediainfo, meta):
-            key = (getattr(mediainfo, 'tmdb_id', None), getattr(meta, 'begin_season', None))
+            key = (identity(mediainfo), getattr(meta, 'begin_season', None))
             if key not in subscription_cache:
                 subscription_cache[key] = subscribechain.exists(mediainfo=mediainfo, meta=meta)
             else:
@@ -1009,7 +1011,10 @@ class RssSubscribeSmart(_PluginBase):
                     if not mediainfo:
                         logger.warn(f'RSS_IDENTITY_DEFER {title}: 未识别到媒体信息')
                         continue
-                    if mediainfo.type == MediaType.TV:
+                    if not identity(mediainfo):
+                        logger.warning(f'RSS_IDENTITY_DEFER {title}: 缺少完整媒体来源和ID')
+                        continue
+                    if mediainfo.type == MediaType.TV and media_identity(mediainfo)[0] == 'themoviedb':
                         # Generic, word-list-free repair for the "old show +
                         # newer namesake" mismatch. Only high-confidence cases
                         # are rebound; everything else keeps the original
@@ -1026,7 +1031,8 @@ class RssSubscribeSmart(_PluginBase):
                             mediainfo = corrected
                             meta.tmdbid = corrected.tmdb_id
                             meta.year = corrected.year
-                    if not download_mode and mediainfo.type == MediaType.TV:
+                    if (not download_mode and mediainfo.type == MediaType.TV
+                            and media_identity(mediainfo)[0] == 'themoviedb'):
                         review = reviewer.review(
                             mediainfo, names=[meta.name, getattr(mediainfo, 'original_title', None),
                                               getattr(mediainfo, 'title', None)],
@@ -1099,7 +1105,7 @@ class RssSubscribeSmart(_PluginBase):
                         # batch. Once one submission succeeds, defer later releases;
                         # Guard still decides quality across prior/live state.
                         if mediainfo.type == MediaType.MOVIE:
-                            movie_key = (getattr(mediainfo, 'tmdb_id', None), getattr(mediainfo, 'year', None))
+                            movie_key = (identity(mediainfo), getattr(mediainfo, 'year', None))
                             if movie_key in submitted_movie_keys:
                                 logger.info(f"RSS_ROUND_MOVIE_DEDUPE {mediainfo.title_year}: 本轮已提交其他版本")
                                 continue
@@ -1147,22 +1153,23 @@ class RssSubscribeSmart(_PluginBase):
                                     )
                                     defer_cache.mark(defer_key, f'episode mapping: {err}')
                                     continue
-                                review = reviewer.review(
-                                    mediainfo, names=[meta.name, getattr(mediainfo, 'original_title', None),
-                                                      getattr(mediainfo, 'title', None)],
-                                    season=meta.begin_season, episodes=real_episodes,
-                                    description=description, query_title=title)
-                                if review.blocked:
-                                    continue
-                                mediainfo = review.media
-                                apply_review(meta, review)
+                                if media_identity(mediainfo)[0] == 'themoviedb':
+                                    review = reviewer.review(
+                                        mediainfo, names=[meta.name, getattr(mediainfo, 'original_title', None),
+                                                          getattr(mediainfo, 'title', None)],
+                                        season=meta.begin_season, episodes=real_episodes,
+                                        description=description, query_title=title)
+                                    if review.blocked:
+                                        continue
+                                    mediainfo = review.media
+                                    apply_review(meta, review)
                                 requested = set(meta.episode_list or [])
                                 if requested:
                                     real_episodes &= requested
                                 if not real_episodes:
                                     logger.info(f"RSS_PREFLIGHT_SKIP {mediainfo.title_year}: 种子不包含目标集")
                                     continue
-                                tv_key = (getattr(mediainfo, 'tmdb_id', None), meta.begin_season)
+                                tv_key = (identity(mediainfo), meta.begin_season)
                                 real_episodes -= submitted_tv_episodes.get(tv_key, set())
                                 if not real_episodes:
                                     logger.info(f"RSS_ROUND_TV_DEDUPE {mediainfo.title_year}: 本轮目标集已提交")
@@ -1193,7 +1200,7 @@ class RssSubscribeSmart(_PluginBase):
                                 download_episodes = set(real_episodes or [])
                             tv_key = None
                             if mediainfo.type == MediaType.TV:
-                                tv_key = (getattr(mediainfo, 'tmdb_id', None), meta.begin_season)
+                                tv_key = (identity(mediainfo), meta.begin_season)
                                 logger.info(
                                     f"RSS_FILE_SELECT_PLAN {mediainfo.title_year}: "
                                     f"目标集={sorted(download_episodes or [])}; "
@@ -1246,7 +1253,7 @@ class RssSubscribeSmart(_PluginBase):
                         subscribechain.add(title=mediainfo.title,
                                            year=mediainfo.year,
                                            mtype=mediainfo.type,
-                                           tmdbid=mediainfo.tmdb_id,
+                                           **identity_kwargs(subscribechain.add, mediainfo),
                                            season=meta.begin_season,
                                            exist_ok=True,
                                            username="RSS订阅")

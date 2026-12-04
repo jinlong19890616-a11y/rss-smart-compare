@@ -422,7 +422,7 @@ class PluginFlowTests(unittest.TestCase):
         from recognition_review import RecognitionReviewer, apply_review
         from preflight import (DeferCache, actual_episodes, disc_format_reason,
                                hash_exists, looks_like_torrent, torrent_payload_diagnostic)
-        from smart_guard import exclusive, rule_matches
+        from smart_guard import exclusive, rule_matches, identity, identity_kwargs, media_identity
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.releases, self.submissions, self.tasks, self.logs = [], [], [], []
@@ -491,6 +491,7 @@ class PluginFlowTests(unittest.TestCase):
             'tmdb_review_detail': lambda *args: None,
             'release_rank': load_release_rank(), 'exclusive': exclusive,
             'rule_matches': rule_matches, 'DeferCache': DeferCache,
+            'identity': identity, 'identity_kwargs': identity_kwargs, 'media_identity': media_identity,
             'actual_episodes': actual_episodes, 'disc_format_reason': disc_format_reason,
             'hash_exists': hash_exists, 'looks_like_torrent': looks_like_torrent,
             'torrent_payload_diagnostic': torrent_payload_diagnostic,
@@ -526,6 +527,20 @@ class PluginFlowTests(unittest.TestCase):
         errors = [line for line in self.logs if 'RSS_ITEM_DEFER' in line]
         self.assertEqual(errors, [])
         return [eps for title, eps in self.submissions]
+
+    def test_v3_primary_tmdb_identity_full_download_flow(self):
+        self.media.media_source = 'themoviedb'
+        self.media.media_id = '123'
+        self.assertEqual(self.run_round([self.release()]), [{1}])
+
+    def test_v3_non_tmdb_does_not_enter_tmdb_reviewer(self):
+        self.media.media_source = 'douban'
+        self.media.media_id = '42'
+        self.media.tmdb_id = None
+        def forbidden(*args, **kwargs):
+            raise AssertionError('Non-TMDB identity must not enter TMDB review')
+        self.namespace['RecognitionReviewer'] = lambda **kw: N(review=forbidden)
+        self.assertEqual(self.run_round([self.release()]), [{1}])
 
     def test_config_defaults_and_explicit_legacy_values(self):
         for config, expected in ((None, 0), ({}, 0), ({'enabled': False}, 0),
