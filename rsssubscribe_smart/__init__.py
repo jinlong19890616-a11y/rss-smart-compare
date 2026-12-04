@@ -204,7 +204,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.16"
+    plugin_version = "0.8.17"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -870,7 +870,7 @@ class RssSubscribeSmart(_PluginBase):
         downloadchain = DownloadChain()
         subscribechain = SubscribeChain()
         native = (NativeRound(downloadchain, list_download_history, MAX_QUERY_PAGE_SIZE,
-                              MediaType, logger, query_transfers=verified_transfer_candidates)
+                              MediaType, logger)
                   if list_download_history is not None else None)
         # Process-local caches: they live for this RSS round only and are
         # intentionally discarded on restart so live qBittorrent/Emby state is
@@ -1118,7 +1118,6 @@ class RssSubscribeSmart(_PluginBase):
                             live_existing = media_exists_cached(mediainfo)
                             native.tasks = None
                             native.history.clear()
-                            native.transfers.clear()
                             if not native.needed(mediainfo, meta, live_existing):
                                 continue
                             payload = native.fetch(torrentinfo, result.get('_source_feed_url', ''))

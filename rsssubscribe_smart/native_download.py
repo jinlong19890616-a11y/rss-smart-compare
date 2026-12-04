@@ -22,15 +22,12 @@ def rate_limited(content, reason=''):
 
 
 class NativeRound:
-    def __init__(self, chain, query_history, page_size, media_type, logger,
-                 query_transfers=None):
+    def __init__(self, chain, query_history, page_size, media_type, logger):
         self.chain = chain
         self.query_history = query_history
         self.page_size = page_size
         self.media_type = media_type
         self.logger = logger
-        self.query_transfers = query_transfers
-        self.transfers = {}
         self.tasks = None
         self.history = {}
         self.blocked_sites = set()
@@ -127,37 +124,13 @@ class NativeRound:
             covered.update(episode_numbers(row.episodes, 'E') if row.episodes else requested)
         return covered
 
-    def organized(self, media, season=None):
-        from .smart_guard import identity, media_identity
-        key = (media_identity(media), media.type.value,
-               getattr(media, 'episode_group', None) or '', season)
-        if key not in self.transfers:
-            rows = self.query_transfers(identity(media), season) if self.query_transfers else []
-            self.transfers[key] = [r for r in rows
-                if getattr(r, 'status', None) == True
-                and media_identity(r) == media_identity(media)
-                and getattr(getattr(r, 'type', None), 'value', getattr(r, 'type', None)) == media.type.value
-                and (getattr(r, 'episode_group', None) or '') == key[2]]
-        return self.transfers[key]
-
-    def organized_episodes(self, media, season):
-        covered = set()
-        for row in self.organized(media, season):
-            # Multi-season rows do not specify which episodes belong to which season.
-            if episode_numbers(row.seasons, 'S') == {season}:
-                covered.update(episode_numbers(row.episodes, 'E'))
-        return covered
-
     def needed(self, media, meta, existing):
-        """Cheap, conservative prefetch gate: library -> successful transfers -> live tasks."""
+        """Cheap, conservative prefetch gate: library -> live tasks / this round; no transfer-history queries."""
         from .smart_guard import media_identity
         ident = (media.type.value, media_identity(media))
         if media.type != self.media_type.TV:
             if existing:
                 self.logger.info('RSS_LIBRARY_SKIP 电影已在媒体库，获取种子前跳过')
-                return False
-            if self.organized(media):
-                self.logger.info('RSS_TRANSFER_SKIP 电影有成功整理记录，获取种子前跳过')
                 return False
             if ident in self.submitted_movies or self.live_rows(media):
                 self.logger.info('RSS_PREFETCH_SKIP 电影已有活动任务或本轮提交')
@@ -170,20 +143,12 @@ class NativeRound:
             if episodes <= library:
                 self.logger.info('RSS_LIBRARY_SKIP 目标集已在媒体库，获取种子前跳过')
                 return False
-            transferred = self.organized_episodes(media, season)
-            if episodes <= library | transferred:
-                self.logger.info('RSS_TRANSFER_SKIP 目标集已在媒体库或成功整理记录，获取种子前跳过')
-                return False
             key = (ident, season, getattr(media, 'episode_group', None) or '')
-            covered = library | transferred | self.pending(media, season, episodes)
+            covered = library | self.pending(media, season, episodes)
             covered |= self.submitted_episodes.get(key, set())
             if episodes <= covered:
                 self.logger.info('RSS_PREFETCH_SKIP 目标集已有覆盖，获取种子前跳过')
                 return False
-        else:
-            # An episode-less RSS pack must not be called complete based on one
-            # transfer row (or Python's empty-set subset rule). Inspect its files.
-            self.organized_episodes(media, season)
         return True
 
     def submit(self, media, meta, torrent, existing, content, files, save_path=None,
@@ -199,12 +164,11 @@ class NativeRound:
         # Refresh under the shared submission lock: sibling instances may have submitted.
         self.tasks = None
         self.history.clear()
-        self.transfers.clear()
         if torrent_hash and self.hash_present(torrent_hash):
             self.logger.info('RSS_NATIVE_SKIP 同hash任务已存在')
             return False
         if not tv:
-            if existing or self.organized(media) or ident in self.submitted_movies or self.live_rows(media):
+            if existing or ident in self.submitted_movies or self.live_rows(media):
                 self.logger.info('RSS_NATIVE_SKIP 电影已在库或本轮已提交')
                 return False
         else:
@@ -226,8 +190,7 @@ class NativeRound:
                     return False
             if episodes and len(meta.season_list) <= 1:
                 library = set((getattr(existing, 'seasons', None) or {}).get(season, []) or [])
-                covered = library | self.organized_episodes(media, season)
-                covered |= self.pending(media, season, episodes)
+                covered = library | self.pending(media, season, episodes)
                 covered |= self.submitted_episodes.get(key, set())
                 episodes -= covered
                 if not episodes:

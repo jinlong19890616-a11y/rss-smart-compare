@@ -58,18 +58,18 @@ class NativeTests(unittest.TestCase):
         self.assertFalse(self.round.needed(self.media, self.meta, N(seasons={1: [1, 2]})))
         self.query.assert_not_called()
 
-    def test_prefetch_successful_transfers_skip_even_when_library_missing(self):
+    def test_prefetch_never_queries_successful_transfers(self):
         self.round.query_transfers = Mock(return_value=[self.transfer(episodes='E01-E02')])
-        self.assertFalse(self.round.needed(self.media, self.meta, None))
-        self.query.assert_not_called()
-        self.assertFalse(self.submit())
-        self.chain.download_single.assert_not_called()
+        self.assertTrue(self.round.needed(self.media, self.meta, None))
+        self.assertTrue(self.submit())
+        self.round.query_transfers.assert_not_called()
 
-    def test_partial_transfer_only_selects_missing_files(self):
+    def test_partial_transfer_is_ignored(self):
         self.round.query_transfers = Mock(return_value=[self.transfer()])
         self.assertTrue(self.round.needed(self.media, self.meta, None))
         self.assertTrue(self.submit())
-        self.assertEqual(self.chain.download_single.call_args.kwargs['episodes'], {2})
+        self.assertEqual(self.chain.download_single.call_args.kwargs['episodes'], {1, 2})
+        self.round.query_transfers.assert_not_called()
 
     def test_wrong_source_group_season_failed_type_do_not_cover(self):
         self.round.query_transfers = Mock(return_value=[
@@ -83,16 +83,17 @@ class NativeTests(unittest.TestCase):
         self.assertTrue(self.submit())
         self.assertEqual(self.chain.download_single.call_args.kwargs['episodes'], {1, 2})
 
-    def test_movie_transfer_prevents_fetch(self):
+    def test_movie_transfer_does_not_prevent_fetch(self):
         self.media.type = self.kind.MOVIE
         self.round.query_transfers = Mock(return_value=[self.transfer(type='电影', seasons='', episodes='')])
-        self.assertFalse(self.round.needed(self.media, self.meta, None))
+        self.assertTrue(self.round.needed(self.media, self.meta, None))
+        self.round.query_transfers.assert_not_called()
 
     def test_unknown_pack_is_not_complete_from_partial_transfer(self):
         self.meta.episode_list = []
         self.round.query_transfers = Mock(return_value=[self.transfer()])
         self.assertTrue(self.round.needed(self.media, self.meta, N(seasons={1: [1]})))
-        self.assertTrue(self.submit())
+        self.assertTrue(self.submit(existing=N(seasons={1: [1]})))
         self.assertEqual(self.chain.download_single.call_args.kwargs['episodes'], {2})
 
     def test_library_partial_and_round_dedupe(self):
@@ -225,13 +226,13 @@ class NativePluginFlowTests(unittest.TestCase):
         self.assertEqual(f.torrent_infos, [])
         self.assertEqual(f.submissions, [])
 
-    def test_real_check_transfer_covered_never_fetches_torrent(self):
+    def test_real_check_never_queries_transfer_history(self):
         f = self.flow
-        f.transfers = [N(type='电视剧', media_source='themoviedb', media_id='123',
-                         status=True, episode_group=None, seasons='S01', episodes='E01')]
+        f.namespace['verified_transfer_candidates'] = Mock(side_effect=AssertionError('no transfer query'))
         f.run_round([{'title': 'Show S01E01 1080p', 'size': 100}])
-        self.assertEqual(f.torrent_infos, [])
-        self.assertEqual(f.submissions, [])
+        self.assertEqual(len(f.torrent_infos), 1)
+        self.assertEqual(len(f.submissions), 1)
+        f.namespace['verified_transfer_candidates'].assert_not_called()
 
     def test_real_check_mapping_fallback(self):
         f = self.flow
