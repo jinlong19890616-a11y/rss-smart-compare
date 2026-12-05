@@ -1,5 +1,10 @@
 """V3 host-driven RSS submission; no direct downloader clients or failure cache."""
 import re
+import json
+import os
+import time
+import tempfile
+from pathlib import Path
 from urllib.parse import urlsplit
 
 
@@ -22,7 +27,7 @@ def rate_limited(content, reason=''):
 
 
 class NativeRound:
-    def __init__(self, chain, query_history, page_size, media_type, logger):
+    def __init__(self, chain, query_history, page_size, media_type, logger, state_dir=None):
         self.chain = chain
         self.query_history = query_history
         self.page_size = page_size
@@ -34,6 +39,52 @@ class NativeRound:
         self.submitted_movies = set()
         self.submitted_episodes = {}
         self.submitted_packs = set()
+        # All access occurs inside the existing cross-instance submission lock.
+        self.receipt_path = (Path(state_dir) / 'rss-native-submitted-v1.json'
+                             if state_dir is not None else None)
+
+    def receipt_key(self, media, season=None):
+        from .smart_guard import media_identity
+        identity = media_identity(media)
+        if identity is None:
+            raise ValueError('媒体身份不明确，不能建立跨轮判重')
+        return json.dumps([media.type.value, identity, season,
+                           getattr(media, 'episode_group', None) or ''], ensure_ascii=False)
+
+    def receipts(self):
+        if self.receipt_path is None or not self.receipt_path.exists():
+            return {}
+        # Corrupt/unreadable state must defer, not silently permit duplicate downloads.
+        data = json.loads(self.receipt_path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or data.get('version') != 1:
+            raise ValueError('跨轮判重记录格式异常，暂停提交以免重复下载')
+        now = time.time()
+        return {k: v for k, v in data['records'].items()
+                if now < v['expires']}
+
+    def receipt_coverage(self, media, season=None):
+        item = self.receipts().get(self.receipt_key(media, season))
+        return set(item['episodes']) if item else set()
+
+    def remember(self, media, season=None, episodes=None):
+        if self.receipt_path is None:
+            return
+        data = self.receipts()
+        key = self.receipt_key(media, season)
+        covered = set(data.get(key, {}).get('episodes', [])) | set(episodes or [])
+        data[key] = {'expires': time.time() + 48 * 3600, 'episodes': sorted(covered)}
+        self.receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix='.rss-submitted-', dir=self.receipt_path.parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as out:
+                json.dump({'version': 1, 'records': data}, out, ensure_ascii=False)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temporary, self.receipt_path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        self.logger.info('RSS_CROSS_ROUND_SAVE 已保存成功提交季集，跨轮/跨分身保护48小时')
 
     @staticmethod
     def site_key(torrent, feed=''):
@@ -116,7 +167,10 @@ class NativeRound:
                    for t in self.task_snapshot() if t.hash)
 
     def pending(self, media, season, requested):
-        covered = set()
+        covered = self.receipt_coverage(media, season)
+        if requested and set(requested) <= covered:
+            self.logger.info('RSS_CROSS_ROUND_SKIP 目标集已有成功提交记录，跨轮保护中')
+            return covered
         for row in self.live_rows(media):
             if season not in episode_numbers(row.seasons, 'S'):
                 continue
@@ -132,7 +186,8 @@ class NativeRound:
             if existing:
                 self.logger.info('RSS_LIBRARY_SKIP 电影已在媒体库，获取种子前跳过')
                 return False
-            if ident in self.submitted_movies or self.live_rows(media):
+            if (self.receipt_key(media) in self.receipts()
+                    or ident in self.submitted_movies or self.live_rows(media)):
                 self.logger.info('RSS_PREFETCH_SKIP 电影已有活动任务或本轮提交')
                 return False
             return True
@@ -168,7 +223,8 @@ class NativeRound:
             self.logger.info('RSS_NATIVE_SKIP 同hash任务已存在')
             return False
         if not tv:
-            if existing or ident in self.submitted_movies or self.live_rows(media):
+            if (existing or self.receipt_key(media) in self.receipts()
+                    or ident in self.submitted_movies or self.live_rows(media)):
                 self.logger.info('RSS_NATIVE_SKIP 电影已在库或本轮已提交')
                 return False
         else:
@@ -217,10 +273,12 @@ class NativeRound:
                 self.logger.warning('RSS_NATIVE_FAILED 宿主未确认提交，下轮重试，不写资源冷却')
                 return False
             self.logger.warning('RSS_NATIVE_SUBMITTED 接口未返回成功，但宿主已有同hash任务，按已提交处理')
-        if tv and episodes:
+        if tv and episodes and len(meta.season_list) <= 1:
+            self.remember(media, season, episodes)
             self.submitted_episodes.setdefault(key, set()).update(episodes)
         elif tv:
             self.submitted_packs.add(scope)
         else:
+            self.remember(media)
             self.submitted_movies.add(ident)
         return True

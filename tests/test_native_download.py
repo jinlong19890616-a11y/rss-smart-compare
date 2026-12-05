@@ -132,6 +132,74 @@ class NativeTests(unittest.TestCase):
         self.rows.append(self.row())
         self.assertFalse(self.submit())
 
+    def persisted_round(self, directory):
+        return NativeRound(self.chain, self.query, 100, self.kind, self.log,
+                           state_dir=directory)
+
+    def test_cross_round_and_clone_receipt_blocks_after_tasks_removed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            self.round = self.persisted_round(directory)
+            self.assertTrue(self.submit())
+            self.round = self.persisted_round(directory)
+            self.assertFalse(self.round.needed(self.media, self.meta, None))
+            self.assertFalse(self.submit())
+            self.assertEqual(self.chain.download_single.call_count, 1)
+
+    def test_cross_round_only_subtracts_exact_episodes_and_identity(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            self.round = self.persisted_round(directory)
+            self.meta.episode_list = [1]
+            self.assertTrue(self.submit(files=['Show.S01E01.mkv']))
+            self.round = self.persisted_round(directory)
+            self.meta.episode_list = [1, 2]
+            self.assertTrue(self.submit())
+            self.assertEqual(self.chain.download_single.call_args.kwargs['episodes'], {2})
+            self.media.episode_group = 'other'
+            self.assertTrue(self.persisted_round(directory).needed(self.media, self.meta, None))
+            self.media.episode_group = None
+            self.media.media_source = 'douban'
+            self.assertTrue(self.persisted_round(directory).needed(self.media, self.meta, None))
+
+    def test_failed_submit_does_not_persist_and_expiry_allows_retry(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            self.round = self.persisted_round(directory)
+            self.chain.download_single.return_value = None
+            self.assertFalse(self.submit())
+            self.assertTrue(self.persisted_round(directory).needed(self.media, self.meta, None))
+            self.chain.download_single.return_value = 'ok'
+            self.assertTrue(self.submit())
+            with patch.object(module.time, 'time', return_value=module.time.time() + 49 * 3600):
+                self.assertTrue(self.persisted_round(directory).needed(self.media, self.meta, None))
+
+    def test_receipts_do_not_cover_other_seasons_or_opaque_packs(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            self.round = self.persisted_round(directory)
+            self.assertTrue(self.submit())
+            self.meta.begin_season = 2
+            self.meta.season_list = [2]
+            self.assertTrue(self.persisted_round(directory).needed(self.media, self.meta, None))
+            self.meta.begin_season = 1
+            self.meta.season_list = [1]
+            self.meta.episode_list = []
+            self.assertTrue(self.persisted_round(directory).needed(self.media, self.meta, None))
+            self.round = self.persisted_round(directory)
+            self.assertFalse(self.submit())  # Real files resolve to protected E01/E02.
+
+    def test_movie_cross_round_and_corrupt_state_defers(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            self.round = self.persisted_round(directory)
+            self.media.type = self.kind.MOVIE
+            self.assertTrue(self.submit())
+            self.assertFalse(self.persisted_round(directory).needed(self.media, self.meta, None))
+            self.round.receipt_path.write_text('broken')
+            with self.assertRaises(ValueError):
+                self.persisted_round(directory).needed(self.media, self.meta, None)
+
     def test_failed_submission_can_retry(self):
         self.chain.download_single.return_value = None
         self.assertFalse(self.submit())
