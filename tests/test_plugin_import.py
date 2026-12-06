@@ -102,6 +102,8 @@ class PackageImportTests(unittest.TestCase):
         package.NativeRound = Mock(return_value=native)
         package.list_download_history = Mock()
         package.MAX_QUERY_PAGE_SIZE = 100
+        package.settings.CONFIG_PATH = Path('/unused-test')
+        package.successful_transfers = Mock(return_value={})
         for cls in (package.RssSubscribeSmart,
                     type('RssSubscribeSmart2', (package.RssSubscribeSmart,), {})):
             plugin = cls()

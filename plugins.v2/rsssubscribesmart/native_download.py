@@ -1,5 +1,44 @@
 """V3 host-driven RSS submission; no direct downloader clients or failure cache."""
 import re
+import sqlite3
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+
+def successful_transfers(db_path, logger):
+    """Bounded read-only snapshot, outside the submission lock; never scan log files."""
+    started = time.monotonic()
+    cutoff = (datetime.now() - timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S')
+    upper = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    connection = sqlite3.connect(Path(db_path).resolve().as_uri() + '?mode=ro',
+                                 uri=True, timeout=2)
+    try:
+        connection.execute('PRAGMA query_only=ON')
+        connection.set_progress_handler(lambda: int(time.monotonic() - started > 3), 1000)
+        rows = connection.execute(
+            'SELECT type,media_source,media_id,seasons,episodes,episode_group '
+            'FROM transferhistory WHERE status=1 AND date>=? AND date<=? LIMIT 50001',
+            (cutoff, upper)).fetchall()
+        if len(rows) > 50000:
+            raise RuntimeError('24小时整理记录超过安全上限，本轮暂缓下载')
+        index = {}
+        for kind, source, media_id, seasons, episodes, group in rows:
+            if not source or not media_id or str(media_id).strip() in ('', '0'):
+                continue
+            key = (kind, source, str(media_id), group or '')
+            coverage = index.setdefault(key, {})
+            season_set = episode_numbers(seasons, 'S')
+            episode_set = episode_numbers(episodes, 'E')
+            if kind == '电影':
+                coverage[None] = True
+            elif len(season_set) == 1 and episode_set:
+                coverage.setdefault(next(iter(season_set)), set()).update(episode_set)
+        logger.info('RSS_TRANSFER_SNAPSHOT 最近24小时成功记录=%s 媒体数=%s 耗时=%.1fms',
+                    len(rows), len(index), (time.monotonic() - started) * 1000)
+        return index
+    finally:
+        connection.close()
 from urllib.parse import urlsplit
 
 
@@ -22,12 +61,13 @@ def rate_limited(content, reason=''):
 
 
 class NativeRound:
-    def __init__(self, chain, query_history, page_size, media_type, logger):
+    def __init__(self, chain, query_history, page_size, media_type, logger, transfers=None):
         self.chain = chain
         self.query_history = query_history
         self.page_size = page_size
         self.media_type = media_type
         self.logger = logger
+        self.transfers = transfers or {}
         self.tasks = None
         self.history = {}
         self.blocked_sites = set()
@@ -115,8 +155,16 @@ class NativeRound:
         return any(str(t.hash).lower() == str(torrent_hash).lower()
                    for t in self.task_snapshot() if t.hash)
 
+    def transfer_coverage(self, media):
+        key = (media.type.value, media.media_source, str(media.media_id),
+               getattr(media, 'episode_group', None) or '')
+        return self.transfers.get(key, {})
+
     def pending(self, media, season, requested):
-        covered = set()
+        covered = set(self.transfer_coverage(media).get(season, set()))
+        if requested and requested <= covered:
+            self.logger.info('RSS_TRANSFER_SKIP 目标集最近24小时已成功整理')
+            return covered
         for row in self.live_rows(media):
             if season not in episode_numbers(row.seasons, 'S'):
                 continue
@@ -125,12 +173,15 @@ class NativeRound:
         return covered
 
     def needed(self, media, meta, existing):
-        """Cheap, conservative prefetch gate: library -> live tasks / this round; no transfer-history queries."""
+        """Library first, then the preloaded successful-transfer snapshot and live tasks."""
         from .smart_guard import media_identity
         ident = (media.type.value, media_identity(media))
         if media.type != self.media_type.TV:
             if existing:
                 self.logger.info('RSS_LIBRARY_SKIP 电影已在媒体库，获取种子前跳过')
+                return False
+            if self.transfer_coverage(media).get(None):
+                self.logger.info('RSS_TRANSFER_SKIP 电影最近24小时已成功整理')
                 return False
             if ident in self.submitted_movies or self.live_rows(media):
                 self.logger.info('RSS_PREFETCH_SKIP 电影已有活动任务或本轮提交')
@@ -168,7 +219,8 @@ class NativeRound:
             self.logger.info('RSS_NATIVE_SKIP 同hash任务已存在')
             return False
         if not tv:
-            if existing or ident in self.submitted_movies or self.live_rows(media):
+            if (existing or self.transfer_coverage(media).get(None)
+                    or ident in self.submitted_movies or self.live_rows(media)):
                 self.logger.info('RSS_NATIVE_SKIP 电影已在库或本轮已提交')
                 return False
         else:

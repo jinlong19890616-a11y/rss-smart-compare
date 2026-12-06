@@ -14,7 +14,7 @@ try:
     from app.sdk.queries import list_download_history, MAX_QUERY_PAGE_SIZE
 except ImportError:
     list_download_history, MAX_QUERY_PAGE_SIZE = None, 100
-from .native_download import NativeRound
+from .native_download import NativeRound, successful_transfers
 
 from app import schemas
 from app.chain.download import DownloadChain
@@ -204,7 +204,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.17"
+    plugin_version = "0.8.19"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -869,8 +869,15 @@ class RssSubscribeSmart(_PluginBase):
                 logger.warning("RSS_SITE_CONFIG_DEFER 站点信息读取失败，本轮保留原有下载行为")
         downloadchain = DownloadChain()
         subscribechain = SubscribeChain()
+        transfers = {}
+        if download_mode and list_download_history is not None:
+            try:
+                transfers = successful_transfers(settings.CONFIG_PATH / 'user.db', logger)
+            except Exception as err:
+                logger.warning(f'RSS_TRANSFER_DEFER 整理成功记录读取失败，本轮暂缓下载，下轮重试：{err}')
+                return
         native = (NativeRound(downloadchain, list_download_history, MAX_QUERY_PAGE_SIZE,
-                              MediaType, logger)
+                              MediaType, logger, transfers=transfers)
                   if list_download_history is not None else None)
         # Process-local caches: they live for this RSS round only and are
         # intentionally discarded on restart so live qBittorrent/Emby state is

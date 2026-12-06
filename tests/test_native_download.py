@@ -53,6 +53,50 @@ class NativeTests(unittest.TestCase):
         data.update(kw)
         return N(**data)
 
+    def test_successful_snapshot_partial_and_exact_identity(self):
+        key = ('电视剧', 'themoviedb', '123', '')
+        self.round.transfers = {key: {1: {1}}}
+        self.assertTrue(self.submit())
+        self.assertEqual(self.chain.download_single.call_args.kwargs['episodes'], {2})
+        self.round.submitted_episodes.clear()
+        self.round.transfers = {key: {1: {1, 2}}}
+        self.assertFalse(self.round.needed(self.media, self.meta, None))
+        self.media.media_id = '456'
+        self.assertTrue(self.round.needed(self.media, self.meta, None))
+        self.media.media_id = '123'
+        self.media.episode_group = 'other'
+        self.assertTrue(self.round.needed(self.media, self.meta, None))
+
+    def test_movie_successful_snapshot_blocks(self):
+        self.media.type = self.kind.MOVIE
+        self.round.transfers = {('电影', 'themoviedb', '123', ''): {None: True}}
+        self.assertFalse(self.round.needed(self.media, self.meta, None))
+        self.assertFalse(self.submit())
+
+    def test_read_only_snapshot_filters_and_never_infers_pack(self):
+        import sqlite3
+        import tempfile
+        from datetime import datetime, timedelta
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'user.db'
+            c = sqlite3.connect(path)
+            c.execute('CREATE TABLE transferhistory (type,media_source,media_id,seasons,episodes,episode_group,status,date)')
+            now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            old = (datetime.now() - timedelta(hours=25)).strftime('%Y-%m-%d %H:%M:%S')
+            rows = [('电视剧', 'themoviedb', '123', 'S01', 'E01', '', 1, now),
+                    ('电视剧', 'themoviedb', '123', 'S01', 'E02', '', 0, now),
+                    ('电视剧', 'themoviedb', '123', 'S01', 'E03', '', 1, old),
+                    ('电视剧', 'themoviedb', '123', 'S01-S02', 'E04', '', 1, now),
+                    ('电视剧', 'themoviedb', '123', 'S01', '', '', 1, now),
+                    ('电影', 'themoviedb', '789', '', '', '', 1, now)]
+            c.executemany('INSERT INTO transferhistory VALUES (?,?,?,?,?,?,?,?)', rows)
+            c.commit()
+            result = module.successful_transfers(path, self.log)
+            self.assertEqual(result[('电视剧', 'themoviedb', '123', '')], {1: {1}})
+            self.assertTrue(result[('电影', 'themoviedb', '789', '')][None])
+            self.assertEqual(c.execute('SELECT count(*) FROM transferhistory').fetchone()[0], 6)
+            c.close()
+
     def test_prefetch_library_skips_without_transfer_or_network_query(self):
         self.round.query_transfers = Mock(side_effect=AssertionError('library must come first'))
         self.assertFalse(self.round.needed(self.media, self.meta, N(seasons={1: [1, 2]})))
@@ -197,7 +241,9 @@ class NativePluginFlowTests(unittest.TestCase):
             chain = old_factory()
             chain.list_torrents = lambda: []
             return chain
-        f.namespace.update(DownloadChain=factory, NativeRound=NativeRound,
+        f.namespace['settings'].CONFIG_PATH = Path('/unused-test')
+        f.namespace.update(successful_transfers=Mock(return_value={}),
+                           DownloadChain=factory, NativeRound=NativeRound,
                            list_download_history=lambda **kw: N(items=[], has_next=False),
                            MAX_QUERY_PAGE_SIZE=100)
         context = types.ModuleType('app.core.context')
@@ -209,6 +255,17 @@ class NativePluginFlowTests(unittest.TestCase):
         self.addCleanup(self.patcher.stop)
         # Direct downloader guard must never be called from the V3 branch.
         f.namespace['QbittorrentModule'] = Mock(side_effect=AssertionError('direct qB forbidden'))
+
+    def test_snapshot_loaded_once_and_failure_defers(self):
+        f = self.flow
+        f.namespace['successful_transfers'].return_value = {
+            ('电视剧', 'themoviedb', '123', ''): {1: {1}}}
+        f.run_round([{'title': 'Show S01E01 1080p', 'size': 100}])
+        f.namespace['successful_transfers'].assert_called_once()
+        self.assertEqual(f.submissions, [])
+        f.namespace['successful_transfers'].side_effect = RuntimeError('timeout')
+        f.run_round([{'title': 'Show S01E02 1080p', 'size': 100, 'eps': [2]}])
+        self.assertEqual(f.submissions, [])
 
     def test_real_check_larger_first_and_partial_missing(self):
         f = self.flow
