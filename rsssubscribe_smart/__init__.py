@@ -204,7 +204,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.19"
+    plugin_version = "0.8.20"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -851,14 +851,27 @@ class RssSubscribeSmart(_PluginBase):
         })
 
     def check(self):
-        """
-        通过用户RSS同步豆瓣想看数据
-        """
+        """Like upstream, serialize refreshes; do not queue overlapping manual runs."""
+        with history_lock:
+            if '_rss_run_lock' not in self.__dict__:
+                self._rss_run_lock = Lock()
+            run_lock = self._rss_run_lock
+        if not run_lock.acquire(blocking=False):
+            logger.info('RSS_RUNNING_SKIP 当前实例上一轮尚未结束，跳过重叠触发')
+            return
+        try:
+            return self._check_round()
+        finally:
+            run_lock.release()
+
+    def _check_round(self):
+        """Upstream-compatible RSS actions with single-version missing-file selection."""
         if not self._address:
             return
         with history_lock:
             history_generation = self.get_data('history_generation') or 0
             history = list(self.get_data('history') or [])
+        processed_titles = {item.get('key') for item in history if isinstance(item, dict)}
         history_additions = []
         download_mode = self._action in ("download", "download_subscribe")
         sites = ()
@@ -977,7 +990,10 @@ class RssSubscribeSmart(_PluginBase):
                         continue
                     seen_fingerprints.add(fingerprint)
                     # 检查是否处理过
-                    if not title or (not download_mode and title in [h.get("key") for h in history]):
+                    if not title:
+                        continue
+                    if (native is not None or not download_mode) and title in processed_titles:
+                        logger.info(f'RSS_HISTORY_SKIP {title}: 原始资源标题已有成功处理历史；失败重试需删除该条历史')
                         continue
                     # A broken link or an unmappable torrent cannot improve on a
                     # later poll; skip it during the backoff window instead of
@@ -1330,6 +1346,7 @@ class RssSubscribeSmart(_PluginBase):
                         "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     }
                     history.append(entry)
+                    processed_titles.add(title)
                     history_additions.append(entry)
                 except Exception as err:
                     logger.error(f'RSS_ITEM_DEFER {title if "title" in locals() else "<unknown>"}: {str(err)}')

@@ -67,6 +67,16 @@ class NativeTests(unittest.TestCase):
         self.media.episode_group = 'other'
         self.assertTrue(self.round.needed(self.media, self.meta, None))
 
+    def test_movie_round_identity_not_title_and_failed_submit_retries(self):
+        self.media.type = self.kind.MOVIE
+        self.chain.download_single.return_value = None
+        self.assertFalse(self.submit())
+        self.chain.download_single.return_value = 'ok'
+        self.assertTrue(self.submit())
+        self.assertFalse(self.submit())
+        self.media.media_id = '456'
+        self.assertTrue(self.submit())
+
     def test_movie_successful_snapshot_blocks(self):
         self.media.type = self.kind.MOVIE
         self.round.transfers = {('电影', 'themoviedb', '123', ''): {None: True}}
@@ -255,6 +265,49 @@ class NativePluginFlowTests(unittest.TestCase):
         self.addCleanup(self.patcher.stop)
         # Direct downloader guard must never be called from the V3 branch.
         f.namespace['QbittorrentModule'] = Mock(side_effect=AssertionError('direct qB forbidden'))
+
+    def test_upstream_title_history_skips_across_rounds(self):
+        f = self.flow
+        release = {'title': 'Show S01E01 1080p', 'size': 100}
+        f.run_round([release])
+        count = len(f.torrent_infos)
+        f.run_round([release])
+        self.assertEqual(len(f.torrent_infos), count)
+        self.assertEqual(len(f.submissions), 1)
+
+    def test_overlapping_run_skips_and_exception_releases_lock(self):
+        from threading import Lock
+        f = self.flow
+        run_lock = Lock()
+        f.plugin._rss_run_lock = run_lock
+        run_lock.acquire()
+        f.plugin.check()
+        f.namespace['successful_transfers'].assert_not_called()
+        run_lock.release()
+        with patch.object(f.plugin, '_check_round', side_effect=RuntimeError('test')):
+            with self.assertRaises(RuntimeError):
+                f.plugin.check()
+        self.assertTrue(run_lock.acquire(blocking=False))
+        run_lock.release()
+
+    def test_movie_seven_releases_across_feeds_submit_one(self):
+        f = self.flow
+        f.media.type = f.kind.MOVIE
+        f.plugin._address = 'feed-a\nfeed-b'
+        releases = [{'title': f'Movie {quality}p version-{i}', 'size': 100 + i}
+                    for i, quality in enumerate([1080, 2160, 2160, 1080, 2160, 1080, 2160])]
+        f.releases = releases
+        f.namespace['RssHelper'] = lambda: N(parse=lambda url, **kw: releases[:3] if url == 'feed-a' else releases[3:])
+        f.plugin.check()
+        self.assertEqual(len(f.submissions), 1)
+        self.assertIn('version-6', f.submissions[0][0])
+
+    def test_best_failed_release_allows_next_candidate(self):
+        f = self.flow
+        f.fail_titles.add('Show S01E01 1080p large')
+        f.run_round([{'title': 'Show S01E01 1080p small', 'size': 100},
+                     {'title': 'Show S01E01 1080p large', 'size': 200}])
+        self.assertTrue(any('small' in title for title, _ in f.submissions))
 
     def test_snapshot_loaded_once_and_failure_defers(self):
         f = self.flow

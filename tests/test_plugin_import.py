@@ -109,6 +109,7 @@ class PackageImportTests(unittest.TestCase):
             plugin = cls()
             plugin.__dict__.update(flow.plugin.__dict__)
             plugin._address = 'test-feed'
+            flow.saved.clear()
             flow.releases[:] = [{'title': 'Show S01E01 1080p', 'size': 100}]
             plugin.check()
         self.assertEqual(native.submit.call_count, 2)

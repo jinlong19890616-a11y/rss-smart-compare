@@ -466,7 +466,7 @@ class PluginFlowTests(unittest.TestCase):
 
         def submit(**kwargs):
             title = kwargs['context'].torrent_info.title
-            eps = kwargs['episodes']
+            eps = kwargs.get('episodes')
             if title in self.fail_titles:
                 return None
             self.submissions.append((title, None if eps is None else set(eps)))
