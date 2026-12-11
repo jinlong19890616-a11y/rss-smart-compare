@@ -419,7 +419,7 @@ class PluginFlowTests(unittest.TestCase):
         from copy import copy
         from unittest.mock import Mock
         from site_identity import match_site, snapshot_sites
-        from recognition_review import RecognitionReviewer, apply_review
+        from recognition_review import RecognitionReviewer, StructuredIdentityReviewer, apply_review
         from preflight import (DeferCache, actual_episodes, disc_format_reason,
                                hash_exists, looks_like_torrent, torrent_payload_diagnostic)
         from smart_guard import exclusive, rule_matches, identity, identity_kwargs, media_identity
@@ -488,7 +488,8 @@ class PluginFlowTests(unittest.TestCase):
             'datetime': datetime, 're': re, 'Guard': Guard, 'resolution': resolution,
             'copy': copy, 'match_site': match_site, 'snapshot_sites': snapshot_sites,
             'SiteOper': lambda: N(list=self.site_list),
-            'RecognitionReviewer': RecognitionReviewer, 'apply_review': apply_review,
+            'RecognitionReviewer': RecognitionReviewer, 'StructuredIdentityReviewer': StructuredIdentityReviewer,
+            'apply_review': apply_review, 'structured_name_candidates': lambda *args: [],
             'tmdb_review_detail': lambda *args: None,
             'release_rank': load_release_rank(), 'exclusive': exclusive,
             'rule_matches': rule_matches, 'DeferCache': DeferCache,

@@ -5,7 +5,74 @@ from types import SimpleNamespace as N
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'rsssubscribe_smart'))
-from recognition_review import RecognitionReviewer, apply_review, structured_evidence
+from recognition_review import RecognitionReviewer, StructuredIdentityReviewer, apply_review, structured_evidence
+
+
+class StructuredIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.kind = N(name='MOVIE', value='电影')
+        self.wrong = N(tmdb_id=709542, title='Vortex', original_title='Vortex',
+                       year='2019', type=self.kind)
+        self.right = N(tmdb_id=606225, title='铤而走险', original_title='Vortex',
+                       year='2019', type=self.kind)
+        self.search = Mock(return_value=[self.right])
+        self.reviewer = StructuredIdentityReviewer(recognize_name=self.search, logger=Mock())
+        self.desc = '<p>◎片　　名　铤而走险<br/>◎译　　名　Vortex<br/>◎年　　代　2019<br/>◎简　　介　正文</p>'
+
+    def test_vortex_unique_bilingual_year_fixes_without_mutation(self):
+        result, blocked = self.reviewer.review(self.wrong, self.desc)
+        self.assertIs(result, self.right)
+        self.assertFalse(blocked)
+        self.assertEqual(self.wrong.tmdb_id, 709542)
+
+    def test_synopsis_is_not_identity(self):
+        self.reviewer.review(self.wrong, '◎简介 片名：铤而走险 年份：2019')
+        self.search.assert_not_called()
+
+    def test_existing_chinese_identity_needs_no_search(self):
+        self.assertEqual(self.reviewer.review(self.right, self.desc), (self.right, False))
+        self.search.assert_not_called()
+
+    def test_cache_once_per_round(self):
+        self.reviewer.review(self.wrong, self.desc)
+        self.reviewer.review(self.wrong, self.desc)
+        self.assertEqual(self.search.call_count, 1)
+
+    def test_multiple_candidates_defer(self):
+        other = N(**{**vars(self.right), 'tmdb_id': 99})
+        self.search.return_value = [self.right, other]
+        self.assertTrue(self.reviewer.review(self.wrong, self.desc)[1])
+
+    def test_remote_failure_does_not_invent_conflict(self):
+        self.search.side_effect = RuntimeError('network')
+        self.assertEqual(self.reviewer.review(self.wrong, self.desc), (self.wrong, False))
+
+    def test_missing_year_no_search(self):
+        self.reviewer.review(self.wrong, '◎片名 铤而走险')
+        self.search.assert_not_called()
+
+    def test_no_english_corroboration_defer(self):
+        self.assertTrue(self.reviewer.review(self.wrong, '◎片名 铤而走险◎年代2019')[1])
+
+    def test_director_conflict_defers(self):
+        self.right._rss_identity_directors = ['Other Director']
+        self.assertTrue(self.reviewer.review(self.wrong,
+            self.desc.replace('◎简', '◎导演 甘剑宇 Jacky Gan<br/>◎简'))[1])
+
+    def test_localized_original_uses_verified_english_alias(self):
+        self.right.original_title = '铤而走险'
+        self.right._rss_identity_aliases = ['Vortex']
+        self.assertIs(self.reviewer.review(self.wrong, self.desc)[0], self.right)
+
+    def test_tv_not_rebound_by_movie_release_year(self):
+        self.wrong.type = N(name='TV', value='电视剧')
+        self.assertEqual(self.reviewer.review(self.wrong, self.desc), (self.wrong, False))
+        self.search.assert_not_called()
+
+    def test_wrong_candidate_year_not_used(self):
+        self.right.year = '2020'
+        self.assertEqual(self.reviewer.review(self.wrong, self.desc), (self.wrong, False))
+
 
 
 def show(cid, name, year, genres, capacities, aliases=()):

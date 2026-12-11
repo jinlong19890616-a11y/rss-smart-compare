@@ -266,6 +266,26 @@ class NativePluginFlowTests(unittest.TestCase):
         # Direct downloader guard must never be called from the V3 branch.
         f.namespace['QbittorrentModule'] = Mock(side_effect=AssertionError('direct qB forbidden'))
 
+    def test_structured_movie_fix_precedes_library_and_fetch(self):
+        f = self.flow
+        f.media.type = f.namespace['MediaType'].MOVIE
+        f.media.title = f.media.original_title = 'Vortex'
+        f.media.year = '2019'
+        f.media.tmdb_id, f.media.media_id = 709542, '709542'
+        from copy import copy
+        right = copy(f.media)
+        right.tmdb_id, right.media_id = 606225, '606225'
+        right.title, right.original_title = '铤而走险', 'Vortex'
+        f.namespace['structured_name_candidates'] = Mock(return_value=[right])
+        checked = []
+        f.plugin.chain.media_exists = lambda **kw: checked.append(kw) or True
+        f.run_round([{'title': 'Vortex 2019 1080p', 'size': 100,
+            'description': '◎片名 铤而走险◎译名 Vortex◎年代2019'}])
+        self.assertTrue(f.namespace['structured_name_candidates'].called)
+        self.assertTrue(checked)
+        self.assertTrue(all(x['mediainfo'].tmdb_id == 606225 for x in checked))
+        self.assertFalse(f.torrent_infos)
+
     def test_upstream_title_history_skips_across_rounds(self):
         f = self.flow
         release = {'title': 'Show S01E01 1080p', 'size': 100}

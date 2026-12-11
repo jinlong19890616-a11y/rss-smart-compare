@@ -13,7 +13,7 @@ def year_of(value):
     return int(match[1]) if match else None
 
 
-def structured_evidence(description):
+def structured_evidence(description, include_fields=False):
     # 只读取显式字段；简介、演员、站点标签及其正文均不参与强类别判断。
     text = unescape(str(description or ''))
     text = re.sub(r'(?i)<(?:br\s*/?|/p|/div|/tr)>', '\n', text)
@@ -49,7 +49,100 @@ def structured_evidence(description):
             genres.add(10764)
     years = {year_of(v) for key in ('年代', '年份') for v in fields.get(key, [])} - {None}
     names = [v for key in ('片名', '译名', '中文名') for v in fields.get(key, []) if v]
-    return genres, next(iter(years)) if len(years) == 1 else None, names
+    result = (genres, next(iter(years)) if len(years) == 1 else None, names)
+    return (*result, fields) if include_fields else result
+
+
+class StructuredIdentityReviewer:
+    """核对明确中文片名对应的候选；不从剧情猜测、不修改共享媒体对象。"""
+    def __init__(self, *, recognize_name, logger=None):
+        self.recognize_name = recognize_name
+        self.logger = logger
+        self.cache = {}
+
+    def review(self, media, description):
+        _, year, names = structured_evidence(description)
+        # 只有明确字段中的完整中文名触发；按斜线分隔别名，不做子串匹配。
+        names = list(dict.fromkeys(n.strip() for value in names
+                     for n in re.split(r'[/／]', value)
+                     if re.search(r'[\u3400-\u9fff]', n) and n.strip()))
+        if not names or not year:
+            return media, False
+        kind = getattr(media, 'type', None)
+        if not (getattr(kind, 'name', '') == 'MOVIE' or getattr(kind, 'value', '') == '电影'):
+            return media, False
+        current_id = str(getattr(media, 'tmdb_id', '') or '')
+        aliases = {name_key(getattr(media, field, ''))
+                   for field in ('title', 'original_title')}
+        if aliases & {name_key(n) for n in names}:
+            return media, False
+        candidates = {}
+        incomplete = False
+        for name in names[:4]:
+            key = (name, year, str(kind))
+            if key not in self.cache:
+                try:
+                    self.cache[key] = self.recognize_name(name, year, kind)
+                except Exception:
+                    self.cache[key] = None
+            hits = self.cache[key]
+            if hits is None:
+                incomplete = True
+                continue
+            for candidate in hits:
+                cid = str(getattr(candidate, 'tmdb_id', '') or '')
+                candidate_names = {name_key(getattr(candidate, f, ''))
+                                   for f in ('title', 'original_title')}
+                if (cid and getattr(candidate, 'type', None) == kind
+                        and year_of(getattr(candidate, 'year', None)) == year
+                        and name_key(name) in candidate_names):
+                    candidates[cid] = candidate
+        if len(names) > 4:
+            incomplete = True
+        # 缺失别名不是已证实冲突：查不到中文候选时不误杀原识别。
+        if not candidates:
+            return media, False
+        if current_id in candidates:
+            return media, False
+        # TV的年份可能是季年份，不能沿用电影的首播年份替换规则。
+        is_movie = getattr(kind, 'name', '') == 'MOVIE' or getattr(kind, 'value', '') == '电影'
+        if not is_movie:
+            return media, False
+        if len(candidates) != 1 or incomplete:
+            if self.logger:
+                self.logger.warning(f'RSS_STRUCTURED_IDENTITY_DEFER TMDB {current_id}: 中文片名候选不唯一或查询不完整，本轮暂缓')
+            return media, True
+        candidate = next(iter(candidates.values()))
+        candidate_aliases = {name_key(n) for n in
+                             [getattr(candidate, f, '') for f in ('title', 'original_title')]
+                             + list(getattr(candidate, '_rss_identity_aliases', []) or []) if n}
+        english_aliases = {name_key(n.strip()) for value in structured_evidence(description)[2]
+                           for n in re.split(r'[/／]', value)
+                           if re.search(r'[a-zA-Z]', n) and not re.search(r'[\u3400-\u9fff]', n)}
+        # 自动改绑须同时有中英文片名和年份，不把单个中文别名当充分证据。
+        if not english_aliases or not english_aliases & candidate_aliases:
+            if self.logger:
+                self.logger.warning(f'RSS_STRUCTURED_IDENTITY_DEFER TMDB {current_id}: 中文候选缺少同源英文片名佐证，本轮暂缓')
+            return media, True
+        fields = structured_evidence(description, include_fields=True)[3]
+        directors = fields.get('导演', [])
+        known_directors = getattr(candidate, '_rss_identity_directors', []) or []
+        if directors and known_directors and not any(
+                name_key(n) and name_key(n) in name_key(value)
+                for n in known_directors for value in directors):
+            if self.logger:
+                self.logger.warning(f'RSS_STRUCTURED_IDENTITY_DEFER TMDB {current_id}: 候选导演与明确字段不一致，本轮暂缓')
+            return media, True
+        # 当前条目有另一个中文片名可能只是别名差异，不能仅因此自动换ID。
+        current_chinese = any(re.search(r'[\u3400-\u9fff]', str(getattr(media, f, '') or ''))
+                              for f in ('title', 'original_title'))
+        if current_chinese:
+            if self.logger:
+                self.logger.warning(f'RSS_STRUCTURED_IDENTITY_DEFER TMDB {current_id}: 中文片名对应另一身份，可能为别名差异，本轮暂缓')
+            return media, True
+        if self.logger:
+            self.logger.warning(f'RSS_STRUCTURED_IDENTITY_FIX TMDB {current_id}->{candidate.tmdb_id}: 明确中文片名与年份唯一匹配')
+        return candidate, False
 
 
 @dataclass

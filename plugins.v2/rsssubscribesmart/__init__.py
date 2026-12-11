@@ -34,7 +34,7 @@ from .subscription_flow import ensure_subscription
 from .site_identity import snapshot_sites, match_site
 from .identity import identity_title_candidates as shared_identity_title_candidates, is_ambiguous_english_title
 from .season_identity import SeasonIdentityFixer, normalize_name as season_name_key
-from .recognition_review import RecognitionReviewer, apply_review
+from .recognition_review import RecognitionReviewer, StructuredIdentityReviewer, apply_review
 from app.core.config import settings
 from app.core.context import MediaInfo, TorrentInfo, Context
 from app.core.metainfo import MetaInfo
@@ -102,6 +102,51 @@ def collect_tmdb_candidates(name: str) -> List[dict]:
                 "popularity": hit.get("popularity") or 0,
                 "vote_count": hit.get("vote_count") or 0,
             })
+        return candidates
+    finally:
+        api.close()
+
+
+def structured_name_candidates(chain, name, year, kind):
+    """完整核验当前页精确同名候选，远程失败不得当成唯一命中。"""
+    from app.modules.themoviedb.tmdbapi import TmdbApi
+    api = TmdbApi()
+    try:
+        search = api.search.movies if kind == MediaType.MOVIE else api.search.tv_shows
+        hits = search(term=name) or []
+        if int(getattr(api.search, 'total_pages', 1) or 1) > 1:
+            raise RuntimeError('候选不完整')
+        if len(hits) > MAX_SEASON_IDENTITY_CANDIDATES:
+            raise RuntimeError('候选过多')
+        candidates = []
+        for hit in hits:
+            if not isinstance(hit, dict) or not hit.get('id'):
+                continue
+            aliases = [hit.get('title'), hit.get('original_title'),
+                       hit.get('name'), hit.get('original_name')]
+            if season_name_key(name) not in {season_name_key(n) for n in aliases if n}:
+                continue
+            date = hit.get('release_date') if kind == MediaType.MOVIE else hit.get('first_air_date')
+            if not date or str(date)[:4] != str(year):
+                continue
+            forced_meta = MetaInfo(title=name)
+            # 按搜索返回的明确ID重新识别，不再执行按名称择优。
+            candidate = chain.recognize_media(
+                meta=forced_meta, mtype=kind, cache=True,
+                **identity_kwargs(chain.recognize_media,
+                    type('TmdbIdentity', (), {'tmdb_id': int(hit['id'])})()))
+            if not candidate:
+                raise RuntimeError('候选详情读取失败')
+            from copy import copy
+            detail = api.get_info(mtype=kind, tmdbid=int(hit['id']))
+            if not detail:
+                raise RuntimeError('候选详情不完整')
+            candidate = copy(candidate)
+            object.__setattr__(candidate, '_rss_identity_aliases', list(detail.get('names') or []) + [
+                detail.get('title'), detail.get('original_title'), detail.get('en_title')])
+            object.__setattr__(candidate, '_rss_identity_directors', [n for p in (detail.get('credits') or {}).get('crew', [])
+                if p.get('job') == 'Director' for n in [p.get('name'), p.get('original_name')] if n])
+            candidates.append(candidate)
         return candidates
     finally:
         api.close()
@@ -204,7 +249,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.20"
+    plugin_version = "0.8.21"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -917,6 +962,9 @@ class RssSubscribeSmart(_PluginBase):
             recognize_by_id=lambda cid, source: force_recognize_by_id(self.chain, cid, source),
             logger=logger, enabled=self._fix_season_identity,
         )
+        identity_reviewer = StructuredIdentityReviewer(
+            recognize_name=lambda name, year, kind: structured_name_candidates(self.chain, name, year, kind),
+            logger=logger)
         cache_hits = {'media': 0, 'library': 0, 'subscription': 0}
 
         def recognize_cached(meta, key):
@@ -1049,6 +1097,14 @@ class RssSubscribeSmart(_PluginBase):
                     if not media_dedupe_identity(mediainfo):
                         logger.warning(f'RSS_IDENTITY_DEFER {title}: 缺少完整媒体来源和ID')
                         continue
+                    if media_identity(mediainfo)[0] == 'themoviedb':
+                        verified, blocked = identity_reviewer.review(mediainfo, description)
+                        if blocked:
+                            continue
+                        if verified is not mediainfo:
+                            mediainfo = verified
+                            meta.tmdbid = verified.tmdb_id
+                            meta.year = verified.year
                     if mediainfo.type == MediaType.TV and media_identity(mediainfo)[0] == 'themoviedb':
                         # Generic, word-list-free repair for the "old show +
                         # newer namesake" mismatch. Only high-confidence cases
