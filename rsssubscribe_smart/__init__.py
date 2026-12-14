@@ -14,7 +14,7 @@ try:
     from app.sdk.queries import list_download_history, MAX_QUERY_PAGE_SIZE
 except ImportError:
     list_download_history, MAX_QUERY_PAGE_SIZE = None, 100
-from .native_download import NativeRound, successful_transfers
+from .native_download import NativeRound, TorrentFetchCache, successful_transfers
 
 from app import schemas
 from app.chain.download import DownloadChain
@@ -28,7 +28,7 @@ from app.modules.qbittorrent import QbittorrentModule
 from .smart_guard import (Guard, exclusive, resolution, rule_matches, identity as media_dedupe_identity,
                           media_identity, identity_kwargs, transfer_identity_filters)
 from .preflight import (actual_episodes, hash_exists, looks_like_torrent,
-                        torrent_payload_diagnostic, disc_format_reason, DeferCache)
+                        torrent_payload_diagnostic, DeferCache)
 from torrentool.api import Torrent
 from .subscription_flow import ensure_subscription
 from .site_identity import snapshot_sites, match_site
@@ -249,7 +249,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.21"
+    plugin_version = "0.8.22"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -935,7 +935,8 @@ class RssSubscribeSmart(_PluginBase):
                 logger.warning(f'RSS_TRANSFER_DEFER 整理成功记录读取失败，本轮暂缓下载，下轮重试：{err}')
                 return
         native = (NativeRound(downloadchain, list_download_history, MAX_QUERY_PAGE_SIZE,
-                              MediaType, logger, transfers=transfers)
+                              MediaType, logger, transfers=transfers,
+                              fetch_cache=TorrentFetchCache(settings.PLUGIN_DATA_PATH))
                   if list_download_history is not None else None)
         # Process-local caches: they live for this RSS round only and are
         # intentionally discarded on restart so live qBittorrent/Emby state is
@@ -1269,11 +1270,6 @@ class RssSubscribeSmart(_PluginBase):
                                     f"({type(err).__name__}: {str(err)[:120]})；本资源冷却"
                                 )
                                 defer_cache.mark(defer_key, 'torrent parse failed')
-                                continue
-                            if disc_format_reason(torrent_files):
-                                logger.info(
-                                    f"RSS_DISC_SKIP {title}: 种子包含原盘目录或文件，提交前跳过；继续择优其他版本"
-                                )
                                 continue
                             real_episodes = None
                             if mediainfo.type == MediaType.TV:

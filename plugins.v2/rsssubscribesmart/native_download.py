@@ -1,4 +1,4 @@
-"""V3 host-driven RSS submission; no direct downloader clients or failure cache."""
+"""V3 host-driven RSS submission with bounded torrent and daily-quota caches."""
 import re
 import sqlite3
 import time
@@ -60,14 +60,80 @@ def rate_limited(content, reason=''):
         '限流', '请求频率')) or bool(re.search(r'(?<!\d)429(?!\d)', text))
 
 
+def single_torrent_quota(content, reason=''):
+    text = (content.decode('utf-8', errors='replace') if isinstance(content, bytes)
+            else str(content or '')) + ' ' + str(reason)
+    return bool(re.search(r'(?:相同|同一|same).{0,12}(?:種子|种子|torrent).{0,40}(?:當天|当天|每日|每天|per day|daily)', text, re.I))
+
+
+class TorrentFetchCache:
+    """有界、非可执行JSON缓存；只缓存有效种子，不缓存媒体覆盖结论。"""
+    def __init__(self, root):
+        self.root = Path(root) / 'rss-torrent-cache-v1'
+
+    @staticmethod
+    def resource_key(site, torrent):
+        import hashlib
+        import json
+        title = str(getattr(torrent, 'title', '') or '').strip()
+        size = getattr(torrent, 'size', None)
+        if not title or size is None or site == ('host', None):
+            return None
+        return hashlib.sha256(json.dumps([site, title, str(size)], ensure_ascii=False).encode()).hexdigest()
+
+    def read(self, key):
+        import json
+        if not key:
+            return None
+        try:
+            p = self.root / (key + '.json')
+            if p.stat().st_size > 6 * 1024 * 1024:
+                return None
+            data = json.loads(p.read_text())
+            return data if isinstance(data, dict) and data.get('expires', 0) > time.time() else None
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def write(self, key, data):
+        import json
+        import os
+        import tempfile
+        if not key:
+            return
+        try:
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            payload = json.dumps(data, ensure_ascii=False)
+            if len(payload.encode()) > 6 * 1024 * 1024:
+                return
+            entries = sorted(self.root.glob('*.json'), key=lambda p: p.stat().st_mtime)
+            total = sum(p.stat().st_size for p in entries)
+            while entries and (len(entries) >= 256 or total + len(payload.encode()) > 64 * 1024 * 1024):
+                p = entries.pop(0)
+                total -= p.stat().st_size
+                p.unlink()
+            fd, temporary = tempfile.mkstemp(dir=self.root, suffix='.tmp')
+            try:
+                with os.fdopen(fd, 'w') as stream:
+                    stream.write(payload)
+                os.replace(temporary, self.root / (key + '.json'))
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+        except (OSError, ValueError, TypeError):
+            pass
+
+
 class NativeRound:
-    def __init__(self, chain, query_history, page_size, media_type, logger, transfers=None):
+    def __init__(self, chain, query_history, page_size, media_type, logger, transfers=None, fetch_cache=None):
         self.chain = chain
         self.query_history = query_history
         self.page_size = page_size
         self.media_type = media_type
         self.logger = logger
         self.transfers = transfers or {}
+        self.fetch_cache = fetch_cache
+        self.payloads = {}
+        self.quota_resources = set()
         self.tasks = None
         self.history = {}
         self.blocked_sites = set()
@@ -82,11 +148,36 @@ class NativeRound:
             'host', urlsplit(feed or getattr(torrent, 'enclosure', '') or '').hostname)
 
     def fetch(self, torrent, feed=''):
-        """Stop only the throttled site for this round; never persist a failure cooldown."""
+        """Reuse valid torrents; isolate daily quotas from round-local site throttling."""
         from inspect import signature
-        from .preflight import looks_like_torrent, disc_format_reason
+        from .preflight import looks_like_torrent
+        import base64
         from torrentool.api import Torrent
         key = self.site_key(torrent, feed)
+        resource = TorrentFetchCache.resource_key(key, torrent)
+        if resource in self.payloads:
+            self.logger.info('RSS_TORRENT_CACHE 命中本轮种子缓存，仍按最新覆盖判重')
+            return self.payloads[resource]
+        cached = self.fetch_cache.read(resource) if self.fetch_cache else None
+        if cached and cached.get('quota'):
+            self.logger.info('RSS_TORRENT_QUOTA_SKIP 该种子当日额度已耗尽，仅跳过此资源')
+            return None
+        if cached:
+            try:
+                content = base64.b64decode(cached['content'], validate=True)
+                files = cached['files']
+                torrent_hash = Torrent.from_string(content).info_hash
+                if not looks_like_torrent(content) or not files or not isinstance(files, list):
+                    raise ValueError('invalid cache')
+                self.logger.info('RSS_TORRENT_CACHE 命中持久种子缓存，仍按最新覆盖判重')
+                self.payloads[resource] = (content, files, torrent_hash)
+                return self.payloads[resource]
+            except Exception:
+                # 损坏缓存只触发重新获取，不阻断资源或输出凭据。
+                pass
+        if resource and resource in self.quota_resources:
+            self.logger.info('RSS_TORRENT_QUOTA_SKIP 该种子额度已耗尽，仅跳过此资源')
+            return None
         if key in self.blocked_sites:
             self.logger.warning('RSS_SITE_RATE_LIMIT 该站本轮已限流，跳过后续请求，下轮重试')
             return None
@@ -97,9 +188,18 @@ class NativeRound:
         params = signature(self.chain.download_torrent).parameters
         options = {k: v for k, v in {'on_failure': failed, 'retry': False,
                                     'notify': False}.items() if k in params}
+        started = time.monotonic()
         content, _, files = self.chain.download_torrent(torrent, **options)
+        self.logger.info(f'RSS_FETCH_TIME 站点取种耗时={(time.monotonic() - started) * 1000:.1f}ms')
         if not looks_like_torrent(content):
-            if rate_limited(content, ' '.join(failures)):
+            if single_torrent_quota(content, ' '.join(failures)):
+                if resource:
+                    self.quota_resources.add(resource)
+                    if self.fetch_cache:
+                        tomorrow = (datetime.now() + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
+                        self.fetch_cache.write(resource, {'quota': True, 'expires': tomorrow.timestamp()})
+                self.logger.warning('RSS_TORRENT_QUOTA 单种每日额度耗尽，仅暂缓此资源至容器本地次日00:05，不停止整站')
+            elif rate_limited(content, ' '.join(failures)):
                 self.blocked_sites.add(key)
                 self.logger.warning('RSS_SITE_RATE_LIMIT 站点请求过于频繁，本轮停止该站，下轮重试；不冷却资源')
             else:
@@ -111,12 +211,16 @@ class NativeRound:
             self.logger.warning('RSS_TORRENT_INVALID 种子解析失败，下轮重试；不冷却资源')
             return None
         if not files:
-            self.logger.warning('RSS_TORRENT_INVALID 无法取得真实文件列表，不能确认原盘规则，下轮重试')
+            self.logger.warning('RSS_TORRENT_INVALID 无法取得真实文件列表，下轮重试')
             return None
-        if disc_format_reason(files):
-            self.logger.info('RSS_DISC_SKIP 种子包含原盘目录或文件，继续择优其他版本')
-            return None
-        return content, files, torrent_hash
+        payload = (content, files, torrent_hash)
+        if resource:
+            self.payloads[resource] = payload
+            if self.fetch_cache:
+                self.fetch_cache.write(resource, {
+                    'content': base64.b64encode(content).decode('ascii'),
+                    'files': list(files), 'expires': time.time() + 7 * 86400})
+        return payload
 
     def task_snapshot(self):
         if self.tasks is None:

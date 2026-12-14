@@ -46,12 +46,9 @@ class DiscPreflightTests(unittest.TestCase):
 
     def test_wiring_before_submission_and_reservation(self):
         source = (ROOT / 'rsssubscribe_smart' / '__init__.py').read_text()
-        start = source.index('if disc_format_reason(torrent_files):')
-        self.assertLess(start, source.index('result = downloadchain.download_single('))
-        body = source[start:source.index('if hash_exists(module, torrent_hash):', start)]
-        self.assertIn('continue', body)
-        self.assertNotIn('reserve(', body)
-        self.assertNotIn('submitted_movie_keys.add', body)
+        self.assertNotIn('if disc_format_reason(torrent_files):', source)
+        native = (ROOT / 'rsssubscribe_smart' / 'native_download.py').read_text()
+        self.assertNotIn('if disc_format_reason(files):', native)
 
 
 if __name__ == '__main__':

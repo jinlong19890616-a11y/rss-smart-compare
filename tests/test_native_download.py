@@ -254,6 +254,7 @@ class NativePluginFlowTests(unittest.TestCase):
         f.namespace['settings'].CONFIG_PATH = Path('/unused-test')
         f.namespace.update(successful_transfers=Mock(return_value={}),
                            DownloadChain=factory, NativeRound=NativeRound,
+                           TorrentFetchCache=module.TorrentFetchCache,
                            list_download_history=lambda **kw: N(items=[], has_next=False),
                            MAX_QUERY_PAGE_SIZE=100)
         context = types.ModuleType('app.core.context')
@@ -285,6 +286,79 @@ class NativePluginFlowTests(unittest.TestCase):
         self.assertTrue(checked)
         self.assertTrue(all(x['mediainfo'].tmdb_id == 606225 for x in checked))
         self.assertFalse(f.torrent_infos)
+
+    def test_fetch_cache_cross_round_and_rotating_link(self):
+        f = self.flow
+        cache = module.TorrentFetchCache(f.namespace['settings'].PLUGIN_DATA_PATH)
+        torrent = N(site=12, title='Pack S01', size=100, enclosure='https://example/a?sign=one')
+        chain = N(download_torrent=Mock(return_value=(b'd' + b'x' * 30, None, ['Show.S01E01.mkv'])))
+        a = NativeRound(chain, Mock(), 100, f.namespace['MediaType'], f.namespace['logger'], fetch_cache=cache)
+        first = a.fetch(torrent)
+        torrent.enclosure = 'https://example/a?sign=two'
+        b = NativeRound(chain, Mock(), 100, f.namespace['MediaType'], f.namespace['logger'], fetch_cache=cache)
+        self.assertEqual(b.fetch(torrent), first)
+        self.assertEqual(chain.download_torrent.call_count, 1)
+        torrent.site = 13
+        b.fetch(torrent)
+        self.assertEqual(chain.download_torrent.call_count, 2)
+
+    def test_daily_quota_does_not_block_other_torrents_or_next_round(self):
+        f = self.flow
+        cache = module.TorrentFetchCache(f.namespace['settings'].PLUGIN_DATA_PATH)
+        def download(torrent, on_failure=None, **kw):
+            if torrent.title == 'bad':
+                on_failure('站点限流：相同種子當天最多下載10次')
+                return None, None, None
+            return b'd' + b'x' * 30, None, ['Movie.iso']
+        download_mock = Mock(side_effect=download)
+        def tracked(torrent, on_failure=None, retry=False, notify=False):
+            return download_mock(torrent, on_failure=on_failure)
+        chain = N(download_torrent=tracked)
+        a = NativeRound(chain, Mock(), 100, f.namespace['MediaType'], f.namespace['logger'], fetch_cache=cache)
+        bad = N(site=12, title='bad', size=100)
+        self.assertIsNone(a.fetch(bad))
+        self.assertFalse(a.blocked_sites)
+        self.assertIsNotNone(a.fetch(N(site=12, title='good', size=100)))
+        b = NativeRound(chain, Mock(), 100, f.namespace['MediaType'], f.namespace['logger'], fetch_cache=cache)
+        self.assertIsNone(b.fetch(bad))
+        self.assertEqual(download_mock.call_count, 2)
+
+    def test_real_site_rate_limit_still_blocks_site(self):
+        f = self.flow
+        calls = []
+        def download(torrent, on_failure=None, retry=False, notify=False):
+            calls.append(torrent.title)
+            on_failure('429 Too Many Requests')
+            return None, None, None
+        a = NativeRound(N(download_torrent=download), Mock(), 100,
+                        f.namespace['MediaType'], f.namespace['logger'])
+        self.assertIsNone(a.fetch(N(site=12, title='one', size=100)))
+        self.assertIsNone(a.fetch(N(site=12, title='two', size=100)))
+        self.assertEqual(calls, ['one'])
+
+    def test_cache_corruption_and_size_change_refetch(self):
+        f = self.flow
+        cache = module.TorrentFetchCache(f.namespace['settings'].PLUGIN_DATA_PATH)
+        torrent = N(site=12, title='Corrupt', size=100)
+        key = cache.resource_key(('site', '12'), torrent)
+        cache.write(key, {'content': '!!!', 'files': ['Movie.mkv'], 'expires': module.time.time() + 60})
+        chain = N(download_torrent=Mock(return_value=(b'd' + b'x' * 30, None, ['Movie.mkv'])))
+        a = NativeRound(chain, Mock(), 100, f.namespace['MediaType'], f.namespace['logger'], fetch_cache=cache)
+        self.assertIsNotNone(a.fetch(torrent))
+        torrent.size = 200
+        self.assertIsNotNone(a.fetch(torrent))
+        self.assertEqual(chain.download_torrent.call_count, 2)
+
+    def test_cache_expiry_refetches(self):
+        f = self.flow
+        cache = module.TorrentFetchCache(f.namespace['settings'].PLUGIN_DATA_PATH)
+        torrent = N(site=12, title='Expired', size=100)
+        key = cache.resource_key(('site', '12'), torrent)
+        cache.write(key, {'quota': True, 'expires': 0})
+        chain = N(download_torrent=Mock(return_value=(b'd' + b'x' * 30, None, ['Movie.iso'])))
+        a = NativeRound(chain, Mock(), 100, f.namespace['MediaType'], f.namespace['logger'], fetch_cache=cache)
+        self.assertIsNotNone(a.fetch(torrent))
+        chain.download_torrent.assert_called_once()
 
     def test_upstream_title_history_skips_across_rounds(self):
         f = self.flow
@@ -369,11 +443,11 @@ class NativePluginFlowTests(unittest.TestCase):
         f.run_round([{'title': 'Show S01E01 1080p', 'size': 100, 'files': ['01.mkv']}])
         self.assertEqual(len(f.submissions), 1)
 
-    def test_real_check_disc_still_rejected(self):
+    def test_real_check_disc_is_delegated_to_host(self):
         f = self.flow
         f.run_round([{'title': 'Show S01E01 1080p', 'size': 100,
                       'files': ['BDMV/STREAM/00001.m2ts']}])
-        self.assertEqual(f.submissions, [])
+        self.assertEqual(len(f.submissions), 1)
 
     def test_one_empty_feed_does_not_cancel_other_feed(self):
         f = self.flow
