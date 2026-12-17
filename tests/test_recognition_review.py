@@ -19,6 +19,35 @@ class StructuredIdentityTests(unittest.TestCase):
         self.reviewer = StructuredIdentityReviewer(recognize_name=self.search, logger=Mock())
         self.desc = '<p>◎片　　名　铤而走险<br/>◎译　　名　Vortex<br/>◎年　　代　2019<br/>◎简　　介　正文</p>'
 
+    def test_puppet_video_folder_fixes_without_english_alias(self):
+        self.wrong.title = self.wrong.original_title = 'Puppet'
+        self.right.title = self.right.original_title = '借命人'
+        self.right.year = '2024'
+        fixed, blocked = self.reviewer.review_files(self.wrong,
+            ['借命人.Puppet.2024.2160p.WEB-DL/movie.mkv'])
+        self.assertIs(fixed, self.right)
+        self.assertFalse(blocked)
+        self.assertEqual(self.wrong.title, 'Puppet')
+
+    def test_video_path_ignores_subtitle_and_sample(self):
+        fixed, blocked = self.reviewer.review_files(self.wrong,
+            ['借命人.Puppet.2024.srt', 'sample/借命人.Puppet.2024.mkv'])
+        self.assertIs(fixed, self.wrong)
+        self.assertFalse(blocked)
+        self.search.assert_not_called()
+
+    def test_video_path_conflicting_names_still_safe(self):
+        _, blocked = self.reviewer.review_files(self.wrong,
+            ['借命人.2024.mkv', '其他电影.2024.mkv'])
+        self.assertTrue(blocked)
+
+    def test_chinese_only_video_name_is_sufficient(self):
+        self.right.title = self.right.original_title = '借命人'
+        self.right.year = '2024'
+        fixed, blocked = self.reviewer.review_files(self.wrong, ['借命人.2024.1080p.mkv'])
+        self.assertIs(fixed, self.right)
+        self.assertFalse(blocked)
+
     def test_vortex_unique_bilingual_year_fixes_without_mutation(self):
         result, blocked = self.reviewer.review(self.wrong, self.desc)
         self.assertIs(result, self.right)

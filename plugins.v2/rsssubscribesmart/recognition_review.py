@@ -60,7 +60,35 @@ class StructuredIdentityReviewer:
         self.logger = logger
         self.cache = {}
 
-    def review(self, media, description):
+    def review_files(self, media, files, description=''):
+        """只取实际视频路径的明确片名+年份，忽略字幕、样片及无年份目录。"""
+        evidence = set()
+        for item in files or []:
+            path = str(item).replace('\\', '/')
+            if not re.search(r'\.(?:mkv|mp4|m2ts|avi|mov|ts|vob)$', path, re.I):
+                continue
+            if re.search(r'(?:^|[/._ -])(?:sample|trailer|extras?)(?:[/._ -]|$)', path, re.I):
+                continue
+            for part in path.split('/'):
+                match = re.match(r'^([\u3400-\u9fff][\u3400-\u9fff0-9·：: -]{0,79}?)[._ -]+(?:([A-Za-z][A-Za-z0-9 ._\'-]*?)[._ -]+)?((?:19|20)\d{2})(?=[._ ()-]|$)', part)
+                if match:
+                    evidence.add((match[1].strip(), int(match[3]), re.sub(r'[._]+', ' ', match[2] or '').strip()))
+        if not evidence:
+            return media, False
+        if len(evidence) != 1:
+            if self.logger:
+                self.logger.warning('RSS_FILE_IDENTITY_DEFER 视频路径含不同中文片名或年份，不猜测身份')
+            return media, True
+        name, year, english = next(iter(evidence))
+        fields = structured_evidence(description, include_fields=True)[3]
+        text = f'片名：{name}\n年份：{year}'
+        if english:
+            text += f'\n译名：{english}'
+        for director in fields.get('导演', []):
+            text += f'\n导演：{director}'
+        return self.review(media, text, filename_evidence=True)
+
+    def review(self, media, description, *, filename_evidence=False):
         _, year, names = structured_evidence(description)
         # 只有明确字段中的完整中文名触发；按斜线分隔别名，不做子串匹配。
         names = list(dict.fromkeys(n.strip() for value in names
@@ -119,8 +147,8 @@ class StructuredIdentityReviewer:
         english_aliases = {name_key(n.strip()) for value in structured_evidence(description)[2]
                            for n in re.split(r'[/／]', value)
                            if re.search(r'[a-zA-Z]', n) and not re.search(r'[\u3400-\u9fff]', n)}
-        # 自动改绑须同时有中英文片名和年份，不把单个中文别名当充分证据。
-        if not english_aliases or not english_aliases & candidate_aliases:
+        # 实际视频路径的明确中文片名+年份可独立佐证，不因候选英文别名缺失而暂缓。
+        if not filename_evidence and (not english_aliases or not english_aliases & candidate_aliases):
             if self.logger:
                 self.logger.warning(f'RSS_STRUCTURED_IDENTITY_DEFER TMDB {current_id}: 中文候选缺少同源英文片名佐证，本轮暂缓')
             return media, True

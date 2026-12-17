@@ -142,7 +142,7 @@ def structured_name_candidates(chain, name, year, kind):
             if not detail:
                 raise RuntimeError('候选详情不完整')
             candidate = copy(candidate)
-            object.__setattr__(candidate, '_rss_identity_aliases', list(detail.get('names') or []) + [
+            object.__setattr__(candidate, '_rss_identity_aliases', list(detail.get('names') or []) + list(getattr(candidate, 'names', []) or []) + [
                 detail.get('title'), detail.get('original_title'), detail.get('en_title')])
             object.__setattr__(candidate, '_rss_identity_directors', [n for p in (detail.get('credits') or {}).get('crew', [])
                 if p.get('job') == 'Director' for n in [p.get('name'), p.get('original_name')] if n])
@@ -249,7 +249,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.22"
+    plugin_version = "0.8.23"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -1098,10 +1098,15 @@ class RssSubscribeSmart(_PluginBase):
                     if not media_dedupe_identity(mediainfo):
                         logger.warning(f'RSS_IDENTITY_DEFER {title}: 缺少完整媒体来源和ID')
                         continue
+                    identity_pending = False
                     if media_identity(mediainfo)[0] == 'themoviedb':
                         verified, blocked = identity_reviewer.review(mediainfo, description)
                         if blocked:
-                            continue
+                            if download_mode and native is not None and mediainfo.type == MediaType.MOVIE:
+                                identity_pending = True
+                                logger.info('RSS_FILE_IDENTITY_PENDING 详情证据不足，取种后核验中文视频路径')
+                            else:
+                                continue
                         if verified is not mediainfo:
                             mediainfo = verified
                             meta.tmdbid = verified.tmdb_id
@@ -1198,12 +1203,26 @@ class RssSubscribeSmart(_PluginBase):
                             live_existing = media_exists_cached(mediainfo)
                             native.tasks = None
                             native.history.clear()
-                            if not native.needed(mediainfo, meta, live_existing):
+                            if not identity_pending and not native.needed(mediainfo, meta, live_existing):
                                 continue
                             payload = native.fetch(torrentinfo, result.get('_source_feed_url', ''))
                             if payload is None:
                                 continue
                             torrent_content, torrent_files, torrent_hash = payload
+                            if (mediainfo.type == MediaType.MOVIE
+                                    and media_identity(mediainfo)[0] == 'themoviedb'):
+                                verified, blocked = identity_reviewer.review_files(mediainfo, torrent_files, description)
+                                if blocked or (identity_pending and verified is mediainfo):
+                                    logger.warning('RSS_FILE_IDENTITY_DEFER 文件证据仍不足或冲突，不提交错误身份')
+                                    continue
+                                if verified is not mediainfo:
+                                    mediainfo = verified
+                                    meta.tmdbid = verified.tmdb_id
+                                    meta.year = verified.year
+                                    native.tasks = None
+                                    native.history.clear()
+                                    if not native.needed(mediainfo, meta, media_exists_cached(mediainfo)):
+                                        continue
                             if (mediainfo.type == MediaType.TV
                                     and media_identity(mediainfo)[0] == 'themoviedb'):
                                 try:

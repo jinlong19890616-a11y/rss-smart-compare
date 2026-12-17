@@ -267,6 +267,45 @@ class NativePluginFlowTests(unittest.TestCase):
         # Direct downloader guard must never be called from the V3 branch.
         f.namespace['QbittorrentModule'] = Mock(side_effect=AssertionError('direct qB forbidden'))
 
+    def test_file_movie_fix_rechecks_correct_identity(self):
+        f = self.flow
+        f.media.type = f.namespace['MediaType'].MOVIE
+        f.media.title = f.media.original_title = 'Puppet'
+        f.media.year = '2024'
+        f.media.tmdb_id, f.media.media_id = 1293825, '1293825'
+        from copy import copy
+        right = copy(f.media)
+        right.tmdb_id, right.media_id = 1293873, '1293873'
+        right.title = right.original_title = '借命人'
+        f.namespace['structured_name_candidates'] = Mock(return_value=[right])
+        checked = []
+        def exists(**kw):
+            checked.append(kw)
+            return kw['mediainfo'].tmdb_id == 1293873
+        f.plugin.chain.media_exists = exists
+        f.run_round([{'title': 'Puppet 2024 1080p', 'size': 100,
+                      'files': ['借命人.Puppet.2024.1080p/movie.mkv']}])
+        self.assertTrue(any('1293873' in str(x) for x in checked))
+        self.assertEqual(len(f.submissions), 0)
+        self.assertEqual(len(f.torrent_infos), 1)
+
+    def test_missing_description_english_is_resolved_after_fetch(self):
+        f = self.flow
+        f.media.type = f.namespace['MediaType'].MOVIE
+        f.media.title = f.media.original_title = 'Puppet'
+        f.media.year = '2024'
+        f.media.tmdb_id, f.media.media_id = 1293825, '1293825'
+        from copy import copy
+        right = copy(f.media)
+        right.tmdb_id, right.media_id = 1293873, '1293873'
+        right.title = right.original_title = '借命人'
+        f.namespace['structured_name_candidates'] = Mock(return_value=[right])
+        f.run_round([{'title': 'Puppet 2024 1080p', 'size': 100,
+                      'description': '片名：借命人\n年份：2024',
+                      'files': ['借命人.Puppet.2024.1080p/movie.mkv']}])
+        self.assertEqual(len(f.submissions), 1)
+        self.assertEqual(f.media.tmdb_id, 1293825)
+
     def test_structured_movie_fix_precedes_library_and_fetch(self):
         f = self.flow
         f.media.type = f.namespace['MediaType'].MOVIE
