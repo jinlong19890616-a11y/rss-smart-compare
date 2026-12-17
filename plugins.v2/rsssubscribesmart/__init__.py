@@ -249,7 +249,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.23"
+    plugin_version = "0.8.24"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -1199,56 +1199,58 @@ class RssSubscribeSmart(_PluginBase):
                     # V3 follows the host's native selection and submission contract.
                     # Keep the shared lock across instances, not a direct qB client gate.
                     if download_mode and native is not None:
+                        # 网络取种/身份查询不占提交锁；此处预检不是最终判重。
+                        native.tasks = None
+                        native.history.clear()
+                        if not identity_pending and not native.needed(mediainfo, meta, media_exists_cached(mediainfo)):
+                            continue
+                        payload = native.fetch(torrentinfo, result.get('_source_feed_url', ''))
+                        if payload is None:
+                            continue
+                        torrent_content, torrent_files, torrent_hash = payload
+                        if (mediainfo.type == MediaType.MOVIE
+                                and media_identity(mediainfo)[0] == 'themoviedb'):
+                            verified, blocked = identity_reviewer.review_files(mediainfo, torrent_files, description)
+                            if blocked or (identity_pending and verified is mediainfo):
+                                logger.warning('RSS_FILE_IDENTITY_DEFER 文件证据仍不足或冲突，不提交错误身份')
+                                continue
+                            if verified is not mediainfo:
+                                mediainfo = verified
+                                meta.tmdbid = verified.tmdb_id
+                                meta.year = verified.year
+                        if (mediainfo.type == MediaType.TV
+                                and media_identity(mediainfo)[0] == 'themoviedb'):
+                            try:
+                                evidence_episodes = actual_episodes(torrent_files, meta.begin_season)
+                            except (ValueError, TypeError):
+                                evidence_episodes = None
+                            if evidence_episodes:
+                                review = reviewer.review(
+                                    mediainfo, names=[meta.name, getattr(mediainfo, 'original_title', None),
+                                                      getattr(mediainfo, 'title', None)],
+                                    season=meta.begin_season, episodes=evidence_episodes,
+                                    description=description, query_title=title)
+                                if review.blocked:
+                                    continue
+                                mediainfo = review.media
+                                apply_review(meta, review)
+                        if self._filter:
+                            filtered = self.chain.filter_torrents(
+                                rule_groups=filter_groups, torrent_list=[torrentinfo], mediainfo=mediainfo)
+                            if not filtered:
+                                logger.info('RSS_RULE_SKIP 不匹配用户配置的过滤规则')
+                                continue
                         with exclusive(settings.PLUGIN_DATA_PATH):
-                            live_existing = media_exists_cached(mediainfo)
+                            # 清除预检快照，按最终身份实时查库/活动任务再提交。
                             native.tasks = None
                             native.history.clear()
-                            if not identity_pending and not native.needed(mediainfo, meta, live_existing):
+                            live_existing = self.chain.media_exists(mediainfo=mediainfo)
+                            if not native.needed(mediainfo, meta, live_existing):
                                 continue
-                            payload = native.fetch(torrentinfo, result.get('_source_feed_url', ''))
-                            if payload is None:
-                                continue
-                            torrent_content, torrent_files, torrent_hash = payload
-                            if (mediainfo.type == MediaType.MOVIE
-                                    and media_identity(mediainfo)[0] == 'themoviedb'):
-                                verified, blocked = identity_reviewer.review_files(mediainfo, torrent_files, description)
-                                if blocked or (identity_pending and verified is mediainfo):
-                                    logger.warning('RSS_FILE_IDENTITY_DEFER 文件证据仍不足或冲突，不提交错误身份')
-                                    continue
-                                if verified is not mediainfo:
-                                    mediainfo = verified
-                                    meta.tmdbid = verified.tmdb_id
-                                    meta.year = verified.year
-                                    native.tasks = None
-                                    native.history.clear()
-                                    if not native.needed(mediainfo, meta, media_exists_cached(mediainfo)):
-                                        continue
-                            if (mediainfo.type == MediaType.TV
-                                    and media_identity(mediainfo)[0] == 'themoviedb'):
-                                try:
-                                    evidence_episodes = actual_episodes(torrent_files, meta.begin_season)
-                                except (ValueError, TypeError):
-                                    evidence_episodes = None
-                                if evidence_episodes:
-                                    review = reviewer.review(
-                                        mediainfo, names=[meta.name, getattr(mediainfo, 'original_title', None),
-                                                          getattr(mediainfo, 'title', None)],
-                                        season=meta.begin_season, episodes=evidence_episodes,
-                                        description=description, query_title=title)
-                                    if review.blocked:
-                                        continue
-                                    mediainfo = review.media
-                                    apply_review(meta, review)
-                            if self._filter:
-                                filtered = self.chain.filter_torrents(
-                                    rule_groups=filter_groups, torrent_list=[torrentinfo], mediainfo=mediainfo)
-                                if not filtered:
-                                    logger.info('RSS_RULE_SKIP 不匹配用户配置的过滤规则')
-                                    continue
                             if self._action == 'download_subscribe' and mediainfo.type == MediaType.TV:
                                 ensure_subscription(subscribechain, mediainfo, meta, logger)
                             if not native.submit(mediainfo, meta, torrentinfo,
-                                                 media_exists_cached(mediainfo),
+                                                 live_existing,
                                                  torrent_content, torrent_files, self._save_path,
                                                  torrent_hash=torrent_hash):
                                 continue

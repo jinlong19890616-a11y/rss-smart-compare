@@ -362,6 +362,62 @@ class NativePluginFlowTests(unittest.TestCase):
         self.assertIsNone(b.fetch(bad))
         self.assertEqual(download_mock.call_count, 2)
 
+    def test_host_site_wait_persists_and_cache_remains_available(self):
+        f = self.flow
+        cache = module.TorrentFetchCache(f.namespace['settings'].PLUGIN_DATA_PATH)
+        calls = []
+        def download(torrent, on_failure=None, retry=False, notify=False):
+            calls.append(torrent.title)
+            if torrent.title == 'cached':
+                return b'd' + b'x' * 30, None, ['Movie.mkv']
+            on_failure('站点限流：站点设置的访问间隔或次数未到，还需等待 1198 秒')
+            return None, None, []
+        make = lambda: NativeRound(N(download_torrent=download), Mock(), 100,
+            f.namespace['MediaType'], f.namespace['logger'], fetch_cache=cache)
+        cached = N(site=12, title='cached', size=100)
+        a = make()
+        self.assertIsNotNone(a.fetch(cached))
+        self.assertIsNone(a.fetch(N(site=12, title='limited', size=100)))
+        b = make()
+        self.assertIsNone(b.fetch(N(site=12, title='new', size=100)))
+        self.assertIsNotNone(b.fetch(cached))
+        self.assertEqual(calls, ['cached', 'limited'])
+        with patch.object(module.time, 'time', return_value=module.time.time() + 1300):
+            make().fetch(N(site=12, title='new', size=100))
+        self.assertEqual(calls[-1], 'new')
+
+    def test_network_fetch_outside_lock_and_final_recheck_inside(self):
+        f = self.flow
+        from contextlib import contextmanager
+        held = []
+        @contextmanager
+        def lock(root):
+            held.append(True)
+            try:
+                yield
+            finally:
+                held.pop()
+        f.namespace['exclusive'] = lock
+        old = f.namespace['DownloadChain']
+        def factory():
+            chain = old()
+            original = chain.download_torrent
+            def fetch(*args, **kwargs):
+                self.assertFalse(held)
+                return original(*args, **kwargs)
+            chain.download_torrent = fetch
+            return chain
+        f.namespace['DownloadChain'] = factory
+        original_exists = f.plugin.chain.media_exists
+        def exists(**kw):
+            if held:
+                return N(seasons={1: [1]})
+            return original_exists(**kw)
+        f.plugin.chain.media_exists = exists
+        f.run_round([{'title': 'Show S01E01 1080p', 'size': 100}])
+        self.assertEqual(len(f.torrent_infos), 1)
+        self.assertFalse(f.submissions)
+
     def test_real_site_rate_limit_still_blocks_site(self):
         f = self.flow
         calls = []

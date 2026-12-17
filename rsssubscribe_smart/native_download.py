@@ -178,6 +178,12 @@ class NativeRound:
         if resource and resource in self.quota_resources:
             self.logger.info('RSS_TORRENT_QUOTA_SKIP 该种子额度已耗尽，仅跳过此资源')
             return None
+        site_cache_key = TorrentFetchCache.resource_key(key, type('SiteWait', (), {
+            'title': '__rss_site_wait_v1__', 'size': 0})())
+        site_wait = self.fetch_cache.read(site_cache_key) if self.fetch_cache else None
+        if site_wait and site_wait.get('site_wait'):
+            self.logger.info('RSS_SITE_WAIT 站点尚未到宿主许可时间，跳过网络取种；有效缓存仍可复用')
+            return None
         if key in self.blocked_sites:
             self.logger.warning('RSS_SITE_RATE_LIMIT 该站本轮已限流，跳过后续请求，下轮重试')
             return None
@@ -200,6 +206,12 @@ class NativeRound:
                         self.fetch_cache.write(resource, {'quota': True, 'expires': tomorrow.timestamp()})
                 self.logger.warning('RSS_TORRENT_QUOTA 单种每日额度耗尽，仅暂缓此资源至容器本地次日00:05，不停止整站')
             elif rate_limited(content, ' '.join(failures)):
+                reason = ' '.join(failures) + ' ' + (content.decode('utf-8', errors='replace') if isinstance(content, bytes) else str(content or ''))
+                wait = re.search(r'站点设置的访问间隔或次数未到.{0,30}?等待\s*(\d+)\s*秒', reason)
+                if wait and self.fetch_cache:
+                    self.fetch_cache.write(site_cache_key, {
+                        'site_wait': True, 'expires': time.time() + int(wait[1]) + 2})
+                    self.logger.info('RSS_SITE_WAIT 已记录宿主返回的站点等待秒数，跨轮遵守恢复时间')
                 self.blocked_sites.add(key)
                 self.logger.warning('RSS_SITE_RATE_LIMIT 站点请求过于频繁，本轮停止该站，下轮重试；不冷却资源')
             else:
