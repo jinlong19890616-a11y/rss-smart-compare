@@ -35,7 +35,7 @@ from .subscription_flow import ensure_subscription
 from .site_identity import snapshot_sites, match_site
 from .identity import identity_title_candidates as shared_identity_title_candidates, is_ambiguous_english_title
 from .season_identity import (SeasonIdentityFixer, normalize_name as season_name_key,
-                              download_season_reason, year_season)
+                              download_season_reason, year_season, pack_probe_title, probe_file_evidence)
 from .recognition_review import RecognitionReviewer, StructuredIdentityReviewer, apply_review
 from app.core.config import settings
 from app.core.context import MediaInfo, TorrentInfo, Context
@@ -251,7 +251,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.26"
+    plugin_version = "0.8.27"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -971,6 +971,8 @@ class RssSubscribeSmart(_PluginBase):
         # Bound additional year-season inspections; no new TMDB mapping queries.
         year_probe_count = 0
         year_probe_started = None
+        probe_local_count = 0
+        probe_records = TorrentFetchCache(Path(settings.PLUGIN_DATA_PATH) / 'rss-probe-evidence') if native is not None else None
         cache_hits = {'media': 0, 'library': 0, 'subscription': 0}
 
         def recognize_cached(meta, key):
@@ -1118,7 +1120,7 @@ class RssSubscribeSmart(_PluginBase):
                             meta.year = verified.year
                     year_pending = bool(download_mode and mediainfo.type == MediaType.TV
                                         and media_identity(mediainfo)[0] == 'themoviedb'
-                                        and year_season(title))
+                                        and pack_probe_title(title))
                     if (mediainfo.type == MediaType.TV and media_identity(mediainfo)[0] == 'themoviedb'
                             and not year_pending):
                         # Generic, word-list-free repair for the "old show +
@@ -1140,6 +1142,9 @@ class RssSubscribeSmart(_PluginBase):
                     if (download_mode and mediainfo.type == MediaType.TV
                             and media_identity(mediainfo)[0] == 'themoviedb'):
                         season_reason = download_season_reason(mediainfo, meta, [title])
+                        if year_pending and native is None:
+                            logger.warning(f'RSS_SEASON_MAPPING_DEFER {title}: 整包须核验文件证据，旧兼容路径暂缓，不提交')
+                            continue
                         if season_reason and not (year_pending and native is not None):
                             logger.warning(f'RSS_SEASON_MAPPING_DEFER {title}: {season_reason}；不取种、不提交，不写成功历史')
                             continue
@@ -1219,23 +1224,47 @@ class RssSubscribeSmart(_PluginBase):
                         native.history.clear()
                         if not identity_pending and not year_pending and not native.needed(mediainfo, meta, media_exists_cached(mediainfo)):
                             continue
+                        payload = None
+                        probe_key = None
                         if year_pending:
-                            now = time.monotonic()
-                            if year_probe_count >= 2 or (year_probe_started is not None
-                                                        and now - year_probe_started >= 30):
-                                logger.info(f'RSS_YEAR_PROBE_BUDGET {title}: 本轮年份季核验预算用尽，暂缓；不提交')
+                            feed = result.get('_source_feed_url', '')
+                            resource = TorrentFetchCache.resource_key(native.site_key(torrentinfo, feed), torrentinfo)
+                            probe_key = ('probe-v1-' + resource) if resource else None
+                            record = probe_records.read(probe_key)
+                            if record:
+                                logger.info(f'RSS_PROBE_SEEN {title}: 已核验指纹，文件季集 {record.get("summary", "未知")}；仍暂缓，不重复占预算')
                                 continue
-                            if year_probe_started is None:
-                                year_probe_started = now
-                            year_probe_count += 1
-                            logger.info(f'RSS_YEAR_PROBE {title}: 仅获取文件列表核验，沿用缓存及站点等待，不提交视频下载')
-                        payload = native.fetch(torrentinfo, result.get('_source_feed_url', ''))
+                            if probe_local_count >= 50:
+                                logger.info(f'RSS_YEAR_PROBE_BUDGET {title}: 本轮本地核验上限50条，暂缓')
+                                continue
+                            # Only an exact source title match proves this release is active.
+                            if any(getattr(row, 'torrent_name', None) == title
+                                   for row in native.live_rows(mediainfo)):
+                                logger.info(f'RSS_PROBE_ACTIVE_SKIP {title}: 相同身份及原始标题已有活动任务，不取种')
+                                continue
+                            payload = native.fetch(torrentinfo, feed, cache_only=True)
+                            if payload is None:
+                                now = time.monotonic()
+                                if year_probe_count >= 2 or (year_probe_started is not None
+                                                            and now - year_probe_started >= 30):
+                                    logger.info(f'RSS_YEAR_PROBE_BUDGET {title}: 本轮网络核验预算用尽，暂缓；不提交')
+                                    continue
+                                if year_probe_started is None:
+                                    year_probe_started = now
+                                year_probe_count += 1
+                            probe_local_count += 1
+                            logger.info(f'RSS_YEAR_PROBE {title}: 仅获取文件列表核验，缓存不占网络名额，不提交视频下载')
+                        if payload is None:
+                            payload = native.fetch(torrentinfo, result.get('_source_feed_url', ''))
                         if payload is None:
                             continue
                         torrent_content, torrent_files, torrent_hash = payload
                         if year_pending:
-                            logger.warning(f'RSS_SEASON_MAPPING_DEFER {title}: 已获取或复用种子文件列表（{len(torrent_files or [])}项）；'
-                                           '尚无可靠TMDB映射及宿主整理传递保证，不提交、不写成功历史')
+                            evidence = probe_file_evidence(torrent_files)
+                            logger.info(f'RSS_PROBE_EVIDENCE {title}: 文件季集 {evidence["summary"]}；'
+                                        f'未解析视频={evidence["unknown"]} 冲突={evidence["conflicts"]} 截断={evidence["truncated"]}')
+                            probe_records.write(probe_key, dict(evidence, expires=time.time() + 86400))
+                            logger.warning(f'RSS_SEASON_MAPPING_DEFER {title}: 尚无可靠映射及宿主整理传递保证，不提交、不写成功历史')
                             continue
                         if (mediainfo.type == MediaType.MOVIE
                                 and media_identity(mediainfo)[0] == 'themoviedb'):

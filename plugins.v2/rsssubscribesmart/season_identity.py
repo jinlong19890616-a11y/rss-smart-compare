@@ -116,6 +116,55 @@ def year_season(source: Any) -> Optional[int]:
     return int(match[1]) if match else None
 
 
+def pack_probe_title(title: Any) -> bool:
+    """Collection labels are inspection signals, not proof of a season mapping."""
+    text = str(title or '')
+    if year_season(text):
+        return True
+    if re.search(r'20\d{2}[ ._-]*(?:全年|全集)', text):
+        return True
+    return bool(re.search(r'全集|合集', text) and not re.search(
+        r'(?i)(?:E\d+|EP\d+|第\s*\d+\s*[集期])', text))
+
+
+def probe_file_evidence(files):
+    """Bounded local parsing; retain full season numbers and never infer offsets."""
+    seasons, unknown, conflicts = {}, 0, 0
+    entries = list(files or [])
+    for item in entries[:10000]:
+        path = str(item).replace('\\\\', '/')
+        if not re.search(r'(?i)\.(mkv|mp4|avi|mov|ts|m2ts|vob)$', path):
+            continue
+        if re.search(r'(?i)(?:^|[/._ -])(?:sample|trailer|extras?)(?:[/._ -]|$)', path):
+            continue
+        matches = list(re.finditer(
+            r'(?i)(?<![a-z0-9])S(\d{1,4})[ ._-]*E(\d{1,4})(?:[ ._-]*-[ ._-]*(?:E)?(\d{1,4}))?', path))
+        identities = {(int(m[1]), int(m[2]), int(m[3] or m[2])) for m in matches}
+        if len(identities) > 1:
+            conflicts += 1
+            continue
+        if not identities:
+            unknown += 1
+            continue
+        season, start, end = next(iter(identities))
+        if not 0 < start <= end <= 10000:
+            conflicts += 1
+            continue
+        seasons.setdefault(season, set()).update(range(start, end + 1))
+    def ranges(numbers):
+        groups = []
+        for n in sorted(numbers):
+            if groups and n == groups[-1][1] + 1:
+                groups[-1][1] = n
+            else:
+                groups.append([n, n])
+        return ','.join(f'E{a:02d}' if a == b else f'E{a:02d}–E{b:02d}' for a, b in groups)
+    labels = [f'S{s:02d} {ranges(e)}' for s, e in sorted(seasons.items())]
+    text = '; '.join(labels) or '无明确S/E季集'
+    return {'summary': text[:2000], 'unknown': unknown, 'conflicts': conflicts,
+            'truncated': len(entries) > 10000}
+
+
 def download_season_reason(mediainfo: Any, meta: Any, sources=(),
                            current_year: Optional[int] = None) -> Optional[str]:
     """Submission gate, separate from optional same-name identity repair.

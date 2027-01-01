@@ -420,7 +420,7 @@ class PluginFlowTests(unittest.TestCase):
         from unittest.mock import Mock
         from site_identity import match_site, snapshot_sites
         from recognition_review import RecognitionReviewer, StructuredIdentityReviewer, apply_review
-        from season_identity import download_season_reason, year_season
+        from season_identity import download_season_reason, year_season, pack_probe_title, probe_file_evidence
         import time
         from preflight import (DeferCache, actual_episodes, disc_format_reason,
                                hash_exists, looks_like_torrent, torrent_payload_diagnostic)
@@ -493,7 +493,8 @@ class PluginFlowTests(unittest.TestCase):
             'RecognitionReviewer': RecognitionReviewer, 'StructuredIdentityReviewer': StructuredIdentityReviewer,
             'apply_review': apply_review, 'structured_name_candidates': lambda *args: [],
             'download_season_reason': download_season_reason, 'year_season': year_season,
-            'time': time,
+            'pack_probe_title': pack_probe_title, 'probe_file_evidence': probe_file_evidence,
+            'time': time, 'Path': Path,
             'tmdb_review_detail': lambda *args: None,
             'release_rank': load_release_rank(), 'exclusive': exclusive,
             'rule_matches': rule_matches, 'DeferCache': DeferCache,

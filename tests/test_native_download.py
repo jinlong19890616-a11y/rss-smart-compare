@@ -406,12 +406,36 @@ class NativePluginFlowTests(unittest.TestCase):
         self.assertFalse(f.submissions)
         self.assertTrue(any('RSS_YEAR_PROBE_BUDGET' in line for line in f.logs))
         f.run_round(releases)
-        self.assertEqual(len(f.torrent_infos), 2)
+        self.assertEqual(len(f.torrent_infos), 4)
         self.assertFalse(f.submissions)
+        self.assertTrue(any('RSS_PROBE_SEEN' in line for line in f.logs))
+
+    def test_cached_probes_do_not_consume_network_slots(self):
+        f = self.flow
+        f.site_list.return_value = [N(id=12, name='Test', domain='example.test', url='', rss='')]
+        releases = [{'title': f'Show S2027E0{i} 1080p', 'size': 100 + i,
+                     'enclosure': f'https://example.test/download/{i}'} for i in range(1, 5)]
+        f.run_round(releases[:2])
+        # Drop only test probe metadata, leaving valid payload cache intact.
+        cache = module.TorrentFetchCache(Path(f.namespace['settings'].PLUGIN_DATA_PATH) / 'rss-probe-evidence')
+        for path in cache.root.glob('probe-v1-*.json'):
+            path.write_text('{}')
+        f.run_round(releases)
+        self.assertEqual(len(f.torrent_infos), 4)
+        self.assertFalse(f.submissions)
+
+    def test_chinese_full_year_pack_collects_evidence_without_submit(self):
+        f = self.flow
+        f.run_round([{'title': '节目2026全年全集 1080p', 'size': 100,
+                      'files': ['Show.S05E01.mkv', 'Show.S05E02.mkv']}])
+        self.assertEqual(len(f.torrent_infos), 1)
+        self.assertFalse(f.submissions)
+        self.assertTrue(any('S05 E01–E02' in line for line in f.logs))
+        self.assertFalse(f.saved.get('history'))
 
     def test_year_probe_elapsed_budget_stops_next_probe(self):
         f = self.flow
-        f.namespace['time'] = N(monotonic=Mock(side_effect=[0, 31, 32]))
+        f.namespace['time'] = N(monotonic=Mock(side_effect=[0, 31, 32]), time=module.time.time)
         f.run_round([{'title': f'Show S2027E0{i} 1080p', 'size': 100 + i}
                      for i in range(1, 4)])
         self.assertEqual(len(f.torrent_infos), 1)

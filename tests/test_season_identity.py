@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / 'rsssubscribe_smart'))
 from season_identity import (SeasonIdentityFixer, choose_replacement,
                              first_air_year, mismatch_reason, normalize_name,
                              season_capacity, year_math_implausible,
-                             download_season_reason)
+                             download_season_reason, pack_probe_title, probe_file_evidence)
 
 
 def show(cid, name, original, year, seasons, votes, pop=1.0):
@@ -46,6 +46,27 @@ def media(tmdb_id, year, seasons, name=""):
              number_of_seasons=seasons,
              seasons={i: list(range(1, 10)) for i in range(1, seasons + 1)},
              title=name or str(tmdb_id), title_year=f"{name or tmdb_id} ({year})")
+
+
+class ProbeEvidenceTests(unittest.TestCase):
+    def test_collection_detection(self):
+        for title in ('Show S2026', '节目2026全年', '节目 2026 全集', '节目 全集', '节目 合集'):
+            self.assertTrue(pack_probe_title(title))
+        for title in ('Show S05E01', '节目 合集 E01', '节目 全集 第2集', 'Show 2026 1080p'):
+            self.assertFalse(pack_probe_title(title))
+
+    def test_seasons_ranges_and_auxiliary_files(self):
+        result = probe_file_evidence(['Show.S05E01.mkv', 'Show.S05E02-E50.mkv',
+                    'Show.S2026E01.mkv', 'Show.S2026E03.mkv', 'sample.S01E01.mkv',
+                    'Show.S01E01.srt', 'unknown.mp4'])
+        self.assertEqual(result['summary'], 'S05 E01–E50; S2026 E01,E03')
+        self.assertEqual(result['unknown'], 1)
+        self.assertEqual(result['conflicts'], 0)
+
+    def test_conflicting_parent_and_filename_not_used(self):
+        result = probe_file_evidence(['Show.S05E01/Show.S06E01.mkv'])
+        self.assertEqual(result['conflicts'], 1)
+        self.assertEqual(result['summary'], '无明确S/E季集')
 
 
 class DownloadSeasonGateTests(unittest.TestCase):

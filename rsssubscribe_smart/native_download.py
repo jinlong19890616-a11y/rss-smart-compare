@@ -147,7 +147,7 @@ class NativeRound:
         return ('site', str(site)) if site is not None else (
             'host', urlsplit(feed or getattr(torrent, 'enclosure', '') or '').hostname)
 
-    def fetch(self, torrent, feed=''):
+    def fetch(self, torrent, feed='', *, cache_only=False):
         """Reuse valid torrents; isolate daily quotas from round-local site throttling."""
         from inspect import signature
         from .preflight import looks_like_torrent
@@ -175,6 +175,8 @@ class NativeRound:
             except Exception:
                 # 损坏缓存只触发重新获取，不阻断资源或输出凭据。
                 pass
+        if cache_only:
+            return None
         if resource and resource in self.quota_resources:
             self.logger.info('RSS_TORRENT_QUOTA_SKIP 该种子额度已耗尽，仅跳过此资源')
             return None
