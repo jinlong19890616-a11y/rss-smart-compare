@@ -33,7 +33,8 @@ from torrentool.api import Torrent
 from .subscription_flow import ensure_subscription
 from .site_identity import snapshot_sites, match_site
 from .identity import identity_title_candidates as shared_identity_title_candidates, is_ambiguous_english_title
-from .season_identity import SeasonIdentityFixer, normalize_name as season_name_key
+from .season_identity import (SeasonIdentityFixer, normalize_name as season_name_key,
+                              download_season_reason)
 from .recognition_review import RecognitionReviewer, StructuredIdentityReviewer, apply_review
 from app.core.config import settings
 from app.core.context import MediaInfo, TorrentInfo, Context
@@ -249,7 +250,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.24"
+    plugin_version = "0.8.25"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -1128,6 +1129,12 @@ class RssSubscribeSmart(_PluginBase):
                             mediainfo = corrected
                             meta.tmdbid = corrected.tmdb_id
                             meta.year = corrected.year
+                    if (download_mode and mediainfo.type == MediaType.TV
+                            and media_identity(mediainfo)[0] == 'themoviedb'):
+                        season_reason = download_season_reason(mediainfo, meta, [title])
+                        if season_reason:
+                            logger.warning(f'RSS_SEASON_MAPPING_DEFER {title}: {season_reason}；不取种、不提交，不写成功历史')
+                            continue
                     if (not download_mode and mediainfo.type == MediaType.TV
                             and media_identity(mediainfo)[0] == 'themoviedb'):
                         review = reviewer.review(
@@ -1234,6 +1241,13 @@ class RssSubscribeSmart(_PluginBase):
                                     continue
                                 mediainfo = review.media
                                 apply_review(meta, review)
+                        if (mediainfo.type == MediaType.TV
+                                and media_identity(mediainfo)[0] == 'themoviedb'):
+                            season_reason = download_season_reason(
+                                mediainfo, meta, [title, *(torrent_files or [])])
+                            if season_reason:
+                                logger.warning(f'RSS_SEASON_MAPPING_DEFER {title}: {season_reason}；不提交、不写成功历史')
+                                continue
                         if self._filter:
                             filtered = self.chain.filter_torrents(
                                 rule_groups=filter_groups, torrent_list=[torrentinfo], mediainfo=mediainfo)
@@ -1276,6 +1290,13 @@ class RssSubscribeSmart(_PluginBase):
                             # Inspect real torrent metadata BEFORE adding any task.
                             # Never infer a release's contents from TMDB season totals.
                             torrent_content, _, torrent_files = downloadchain.download_torrent(torrentinfo)
+                            if (mediainfo.type == MediaType.TV
+                                    and media_identity(mediainfo)[0] == 'themoviedb'):
+                                season_reason = download_season_reason(
+                                    mediainfo, meta, [title, *(torrent_files or [])])
+                                if season_reason:
+                                    logger.warning(f'RSS_SEASON_MAPPING_DEFER {title}: {season_reason}；不提交、不写成功历史')
+                                    continue
                             if not looks_like_torrent(torrent_content):
                                 logger.warning(
                                     f"RSS_TORRENT_INVALID {title}: 站点返回的不是有效种子 "

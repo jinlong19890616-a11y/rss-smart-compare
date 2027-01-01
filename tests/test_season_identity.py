@@ -6,7 +6,8 @@ from types import SimpleNamespace as N
 sys.path.insert(0, str(Path(__file__).parents[1] / 'rsssubscribe_smart'))
 from season_identity import (SeasonIdentityFixer, choose_replacement,
                              first_air_year, mismatch_reason, normalize_name,
-                             season_capacity, year_math_implausible)
+                             season_capacity, year_math_implausible,
+                             download_season_reason)
 
 
 def show(cid, name, original, year, seasons, votes, pop=1.0):
@@ -45,6 +46,35 @@ def media(tmdb_id, year, seasons, name=""):
              number_of_seasons=seasons,
              seasons={i: list(range(1, 10)) for i in range(1, seasons + 1)},
              title=name or str(tmdb_id), title_year=f"{name or tmdb_id} ({year})")
+
+
+class DownloadSeasonGateTests(unittest.TestCase):
+    def reason(self, show, season, source):
+        return download_season_reason(show, N(begin_season=season, season_list=[season]),
+                                      [source], current_year=2027)
+
+    def test_year_season_truncation_and_full_year_both_defer(self):
+        for season in (202, 2027):
+            for source in ('H!6.S2027E01.Peek.2027.mkv', 'H!6 S2026 2026 2160p'):
+                self.assertIn('年份季', self.reason(media(154770, 2022, 6), season, source))
+
+    def test_explicit_conflict_without_year_token_defers(self):
+        self.assertIn('明确矛盾', self.reason(media(1, 2022, 6), 202, 'Show S202E01'))
+
+    def test_overflow_alone_and_unknown_metadata_remain_compatible(self):
+        self.assertIsNone(self.reason(media(1, 1972, 7), 54, 'Show S54E01'))
+        self.assertIsNone(self.reason(N(), 9, 'Show S09E01'))
+
+    def test_valid_season_and_specials_pass(self):
+        for season in (0, 1, 6):
+            self.assertIsNone(self.reason(media(1, 2022, 6), season, 'Show.2027.1080p'))
+
+    def test_year_token_in_parent_directory_defers(self):
+        self.assertIn('年份季', self.reason(media(1, 2022, 6), 1,
+                                            'H!6.S2027/video.mkv'))
+
+    def test_fixed_identity_is_rechecked(self):
+        self.assertIsNone(self.reason(media(4775, 2007, 19), 9, 'Show S09E01'))
 
 
 class NameAndSeasonTests(unittest.TestCase):

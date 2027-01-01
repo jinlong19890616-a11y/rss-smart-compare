@@ -18,9 +18,9 @@ This module repairs that whole class of mistake without a word list:
 3. Only when that replacement is unambiguous (a unique eligible entry, or a
    clearly dominant one by vote count).
 
-Anything less certain is logged and left alone.  The download is never blocked
-and never deferred by this module: a wrong identity is a metadata problem, not
-a reason to lose a resource.
+The repair helper leaves uncertain identities alone. The separate submission
+gate defers unresolved explicit contradictions and year-numbered seasons rather
+than allowing a known invalid season into the downloader.
 """
 import datetime
 import re
@@ -107,6 +107,30 @@ def mismatch_reason(mediainfo: Any, season: Optional[int],
         return None
     return (f"S{season:02d} 超出 TMDB 已知 {capacity} 季，"
             f"且 {year} 年首播不可能有第 {season} 季")
+
+
+def download_season_reason(mediainfo: Any, meta: Any, sources=(),
+                           current_year: Optional[int] = None) -> Optional[str]:
+    """Submission gate, separate from optional same-name identity repair.
+
+    Never infer a year-season offset. A year-numbered release requires an
+    explicit, verified mapping (not currently available), so defer it. Ordinary
+    season drift is only blocked with the existing independent year conflict.
+    """
+    year = current_year or datetime.date.today().year
+    for source in sources:
+        match = re.search(r'(?i)(?<![a-z0-9])S((?:19|20)\d{2})(?=E\d|[^a-z0-9]|$)',
+                          str(source or ''))
+        if match:
+            return (f'原始资源使用年份季 S{match[1]}，尚无经过核实的 TMDB 季集映射；'
+                    '不沿用截断季号，也不猜测年份偏移')
+    seasons = set(getattr(meta, 'season_list', None) or [])
+    seasons.add(getattr(meta, 'begin_season', None))
+    for season in sorted(s for s in seasons if isinstance(s, int)):
+        reason = mismatch_reason(mediainfo, season, year)
+        if reason:
+            return reason + '；身份纠正后仍存在明确矛盾，季集未核实'
+    return None
 
 
 def choose_replacement(candidates: Optional[List[dict]], *, query: str,
@@ -201,7 +225,7 @@ class SeasonIdentityFixer:
                 self.stats["skipped"] += 1
                 self._log("warning",
                           f"RSS_SEASON_IDENTITY_SUSPECT {query_names[0]} S{season:02d}: "
-                          f"{reason}；{status}，保持原识别结果继续处理（不影响下载）")
+                          f"{reason}；{status}，未纠正身份；下载模式由季集门禁决定是否暂缓")
             return mediainfo
         if first_time:
             self.stats["fixed"] += 1

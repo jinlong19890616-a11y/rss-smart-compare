@@ -386,6 +386,44 @@ class NativePluginFlowTests(unittest.TestCase):
             make().fetch(N(site=12, title='new', size=100))
         self.assertEqual(calls[-1], 'new')
 
+    def test_year_season_title_blocks_before_fetch_even_review_disabled(self):
+        f = self.flow
+        f.plugin._fix_season_identity = False
+        f.run_round([{'title': 'H!6 S2027E01 Peek 2027 2160p', 'size': 100}])
+        self.assertFalse(f.torrent_infos)
+        self.assertFalse(f.submissions)
+        self.assertTrue(any('RSS_SEASON_MAPPING_DEFER' in line for line in f.logs))
+        self.assertFalse(f.saved.get('history'))
+
+    def test_unresolved_season_conflict_blocks_before_fetch(self):
+        f = self.flow
+        f.media.year = '2022'
+        f.media.number_of_seasons = 6
+        original_meta = f.namespace['MetaInfo']
+        def meta(*args, **kwargs):
+            value = original_meta(*args, **kwargs)
+            value.begin_season = 202
+            value.season_list = [202]
+            return value
+        f.namespace['MetaInfo'] = meta
+        f.run_round([{'title': 'Show S202E01 1080p', 'size': 100}])
+        self.assertFalse(f.torrent_infos)
+        self.assertFalse(f.submissions)
+        self.assertTrue(any('RSS_SEASON_MAPPING_DEFER' in line for line in f.logs))
+
+    def test_year_season_only_in_payload_blocks_before_submit(self):
+        f = self.flow
+        old = f.namespace['DownloadChain']
+        def factory():
+            chain = old()
+            chain.download_torrent = lambda *a, **kw: (
+                b'd' + b'x' * 30, None, ['H!6.S2027E01.Peek.mkv'])
+            return chain
+        f.namespace['DownloadChain'] = factory
+        f.run_round([{'title': 'Show S01E01 1080p', 'size': 100}])
+        self.assertFalse(f.submissions)
+        self.assertTrue(any('RSS_SEASON_MAPPING_DEFER' in line for line in f.logs))
+
     def test_network_fetch_outside_lock_and_final_recheck_inside(self):
         f = self.flow
         from contextlib import contextmanager
