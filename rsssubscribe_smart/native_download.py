@@ -147,6 +147,18 @@ class NativeRound:
         return ('site', str(site)) if site is not None else (
             'host', urlsplit(feed or getattr(torrent, 'enclosure', '') or '').hostname)
 
+    def network_allowed(self, torrent, feed=''):
+        """Read-only eligibility; quota/wait skips must not consume probe slots."""
+        key = self.site_key(torrent, feed)
+        resource = TorrentFetchCache.resource_key(key, torrent)
+        cached = self.fetch_cache.read(resource) if self.fetch_cache else None
+        if resource in self.quota_resources or (cached and cached.get('quota')):
+            return False
+        wait_key = TorrentFetchCache.resource_key(key, type('SiteWait', (), {
+            'title': '__rss_site_wait_v1__', 'size': 0})())
+        wait = self.fetch_cache.read(wait_key) if self.fetch_cache else None
+        return key not in self.blocked_sites and not (wait and wait.get('site_wait'))
+
     def fetch(self, torrent, feed='', *, cache_only=False):
         """Reuse valid torrents; isolate daily quotas from round-local site throttling."""
         from inspect import signature

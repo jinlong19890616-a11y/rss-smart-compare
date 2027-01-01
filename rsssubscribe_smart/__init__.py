@@ -251,7 +251,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.27"
+    plugin_version = "0.8.27.1"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -1120,7 +1120,7 @@ class RssSubscribeSmart(_PluginBase):
                             meta.year = verified.year
                     year_pending = bool(download_mode and mediainfo.type == MediaType.TV
                                         and media_identity(mediainfo)[0] == 'themoviedb'
-                                        and pack_probe_title(title))
+                                        and pack_probe_title(title, meta, mediainfo))
                     if (mediainfo.type == MediaType.TV and media_identity(mediainfo)[0] == 'themoviedb'
                             and not year_pending):
                         # Generic, word-list-free repair for the "old show +
@@ -1244,6 +1244,9 @@ class RssSubscribeSmart(_PluginBase):
                                 continue
                             payload = native.fetch(torrentinfo, feed, cache_only=True)
                             if payload is None:
+                                if not native.network_allowed(torrentinfo, feed):
+                                    logger.info(f'RSS_PROBE_WAIT {title}: 单种配额或站点等待中，不取种、不占网络名额')
+                                    continue
                                 now = time.monotonic()
                                 if year_probe_count >= 2 or (year_probe_started is not None
                                                             and now - year_probe_started >= 30):

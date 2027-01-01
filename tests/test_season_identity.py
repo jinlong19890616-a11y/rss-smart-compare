@@ -55,6 +55,19 @@ class ProbeEvidenceTests(unittest.TestCase):
         for title in ('Show S05E01', '节目 合集 E01', '节目 全集 第2集', 'Show 2026 1080p'):
             self.assertFalse(pack_probe_title(title))
 
+    def test_normal_season_collection_is_not_probe(self):
+        known = media(1, 2022, 6)
+        self.assertFalse(pack_probe_title('Show S05 全集 Complete', media=known))
+        self.assertTrue(pack_probe_title('Show S07 全集', media=known))
+        self.assertTrue(pack_probe_title('Show 2026全年 S05 全集', media=known))
+        self.assertTrue(pack_probe_title('Show 全集', N(begin_season=1), known))
+        self.assertFalse(pack_probe_title('Show 全集', N(org_string='Show S05'), known))
+
+    def test_excessive_episode_span_is_conflict(self):
+        result = probe_file_evidence(['Show.S05E01-E10000.mkv', 'Show.S05E01-E501.mkv'])
+        self.assertEqual(result['conflicts'], 2)
+        self.assertEqual(result['summary'], '无明确S/E季集')
+
     def test_seasons_ranges_and_auxiliary_files(self):
         result = probe_file_evidence(['Show.S05E01.mkv', 'Show.S05E02-E50.mkv',
                     'Show.S2026E01.mkv', 'Show.S2026E03.mkv', 'sample.S01E01.mkv',

@@ -410,6 +410,37 @@ class NativePluginFlowTests(unittest.TestCase):
         self.assertFalse(f.submissions)
         self.assertTrue(any('RSS_PROBE_SEEN' in line for line in f.logs))
 
+    def test_normal_season_complete_pack_keeps_submission(self):
+        f = self.flow
+        f.media.number_of_seasons = 6
+        original = f.namespace['MetaInfo']
+        def meta(*args, **kwargs):
+            value = original(*args, **kwargs)
+            value.begin_season = 5
+            value.season_list = [5]
+            return value
+        f.namespace['MetaInfo'] = meta
+        f.run_round([{'title': 'Show S05 全集 Complete 1080p', 'size': 100,
+                      'files': ['Show.S05E01.mkv', 'Show.S05E02.mkv'], 'eps': [1, 2]}])
+        self.assertTrue(f.submissions)
+        self.assertFalse(any('RSS_YEAR_PROBE ' in line for line in f.logs))
+
+    def test_waiting_probes_do_not_consume_network_slots(self):
+        f = self.flow
+        old = f.namespace['NativeRound']
+        def factory(*args, **kwargs):
+            value = old(*args, **kwargs)
+            allowed = value.network_allowed
+            value.network_allowed = lambda torrent, feed='': (
+                'Wait' not in torrent.title and allowed(torrent, feed))
+            return value
+        f.namespace['NativeRound'] = factory
+        f.run_round([{'title': f'Wait S2027E0{i}', 'size': 200 + i} for i in range(3)]
+                    + [{'title': f'Good S2027E0{i}', 'size': 100 + i} for i in range(2)])
+        self.assertEqual(len(f.torrent_infos), 2)
+        self.assertTrue(all('Good' in item.title for item in f.torrent_infos))
+        self.assertFalse(f.submissions)
+
     def test_cached_probes_do_not_consume_network_slots(self):
         f = self.flow
         f.site_list.return_value = [N(id=12, name='Test', domain='example.test', url='', rss='')]

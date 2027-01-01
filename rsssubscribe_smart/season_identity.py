@@ -116,13 +116,23 @@ def year_season(source: Any) -> Optional[int]:
     return int(match[1]) if match else None
 
 
-def pack_probe_title(title: Any) -> bool:
+def pack_probe_title(title: Any, meta=None, media=None) -> bool:
     """Collection labels are inspection signals, not proof of a season mapping."""
     text = str(title or '')
     if year_season(text):
         return True
     if re.search(r'20\d{2}[ ._-]*(?:全年|全集)', text):
         return True
+    explicit = {int(m[1]) for m in re.finditer(
+        r'(?i)(?<![a-z0-9])S(\d{1,4})(?=E\d|[^a-z0-9]|$)', text)}
+    if not explicit and meta is not None:
+        # Do not trust begin_season alone: hosts may default an absent season to 1.
+        raw = str(getattr(meta, 'org_string', '') or '')
+        explicit = {int(m[1]) for m in re.finditer(
+            r'(?i)(?<![a-z0-9])S(\d{1,4})(?=E\d|[^a-z0-9]|$)', raw)}
+    capacity = season_capacity(media)
+    if explicit and capacity is not None and all(1 <= s <= min(99, capacity) for s in explicit):
+        return False
     return bool(re.search(r'全集|合集', text) and not re.search(
         r'(?i)(?:E\d+|EP\d+|第\s*\d+\s*[集期])', text))
 
@@ -138,7 +148,7 @@ def probe_file_evidence(files):
         if re.search(r'(?i)(?:^|[/._ -])(?:sample|trailer|extras?)(?:[/._ -]|$)', path):
             continue
         matches = list(re.finditer(
-            r'(?i)(?<![a-z0-9])S(\d{1,4})[ ._-]*E(\d{1,4})(?:[ ._-]*-[ ._-]*(?:E)?(\d{1,4}))?', path))
+            r'(?i)(?<![a-z0-9])S(\d{1,4})[ ._-]*E(\d{1,5})(?:[ ._-]*-[ ._-]*(?:E)?(\d{1,5}))?(?!\d)', path))
         identities = {(int(m[1]), int(m[2]), int(m[3] or m[2])) for m in matches}
         if len(identities) > 1:
             conflicts += 1
@@ -147,7 +157,7 @@ def probe_file_evidence(files):
             unknown += 1
             continue
         season, start, end = next(iter(identities))
-        if not 0 < start <= end <= 10000:
+        if not (0 < start <= end <= 10000 and end - start + 1 <= 500):
             conflicts += 1
             continue
         seasons.setdefault(season, set()).update(range(start, end + 1))
