@@ -386,14 +386,36 @@ class NativePluginFlowTests(unittest.TestCase):
             make().fetch(N(site=12, title='new', size=100))
         self.assertEqual(calls[-1], 'new')
 
-    def test_year_season_title_blocks_before_fetch_even_review_disabled(self):
+    def test_year_season_title_probes_but_never_submits_even_review_disabled(self):
         f = self.flow
         f.plugin._fix_season_identity = False
         f.run_round([{'title': 'H!6 S2027E01 Peek 2027 2160p', 'size': 100}])
-        self.assertFalse(f.torrent_infos)
+        self.assertEqual(len(f.torrent_infos), 1)
         self.assertFalse(f.submissions)
         self.assertTrue(any('RSS_SEASON_MAPPING_DEFER' in line for line in f.logs))
         self.assertFalse(f.saved.get('history'))
+
+    def test_year_probe_round_limit_and_cache_reuse(self):
+        f = self.flow
+        f.site_list.return_value = [N(id=12, name='Test', domain='example.test', url='', rss='')]
+        releases = [{'title': f'Show S2027E0{i} 1080p', 'size': 100 + i,
+                     'enclosure': f'https://example.test/download/{i}'}
+                    for i in range(1, 5)]
+        f.run_round(releases)
+        self.assertEqual(len(f.torrent_infos), 2)
+        self.assertFalse(f.submissions)
+        self.assertTrue(any('RSS_YEAR_PROBE_BUDGET' in line for line in f.logs))
+        f.run_round(releases)
+        self.assertEqual(len(f.torrent_infos), 2)
+        self.assertFalse(f.submissions)
+
+    def test_year_probe_elapsed_budget_stops_next_probe(self):
+        f = self.flow
+        f.namespace['time'] = N(monotonic=Mock(side_effect=[0, 31, 32]))
+        f.run_round([{'title': f'Show S2027E0{i} 1080p', 'size': 100 + i}
+                     for i in range(1, 4)])
+        self.assertEqual(len(f.torrent_infos), 1)
+        self.assertFalse(f.submissions)
 
     def test_unresolved_season_conflict_blocks_before_fetch(self):
         f = self.flow

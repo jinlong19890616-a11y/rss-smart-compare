@@ -1,6 +1,7 @@
 import datetime
 import re
 import traceback
+import time
 from copy import copy
 from pathlib import Path
 from threading import Lock
@@ -34,7 +35,7 @@ from .subscription_flow import ensure_subscription
 from .site_identity import snapshot_sites, match_site
 from .identity import identity_title_candidates as shared_identity_title_candidates, is_ambiguous_english_title
 from .season_identity import (SeasonIdentityFixer, normalize_name as season_name_key,
-                              download_season_reason)
+                              download_season_reason, year_season)
 from .recognition_review import RecognitionReviewer, StructuredIdentityReviewer, apply_review
 from app.core.config import settings
 from app.core.context import MediaInfo, TorrentInfo, Context
@@ -250,7 +251,7 @@ class RssSubscribeSmart(_PluginBase):
     # 插件图标
     plugin_icon = "rss.png"
     # 插件版本
-    plugin_version = "0.8.25"
+    plugin_version = "0.8.26"
     # 插件作者
     plugin_author = "local-compare"
     # 作者主页
@@ -967,6 +968,9 @@ class RssSubscribeSmart(_PluginBase):
         identity_reviewer = StructuredIdentityReviewer(
             recognize_name=lambda name, year, kind: structured_name_candidates(self.chain, name, year, kind),
             logger=logger)
+        # Bound additional year-season inspections; no new TMDB mapping queries.
+        year_probe_count = 0
+        year_probe_started = None
         cache_hits = {'media': 0, 'library': 0, 'subscription': 0}
 
         def recognize_cached(meta, key):
@@ -1112,7 +1116,11 @@ class RssSubscribeSmart(_PluginBase):
                             mediainfo = verified
                             meta.tmdbid = verified.tmdb_id
                             meta.year = verified.year
-                    if mediainfo.type == MediaType.TV and media_identity(mediainfo)[0] == 'themoviedb':
+                    year_pending = bool(download_mode and mediainfo.type == MediaType.TV
+                                        and media_identity(mediainfo)[0] == 'themoviedb'
+                                        and year_season(title))
+                    if (mediainfo.type == MediaType.TV and media_identity(mediainfo)[0] == 'themoviedb'
+                            and not year_pending):
                         # Generic, word-list-free repair for the "old show +
                         # newer namesake" mismatch. Only high-confidence cases
                         # are rebound; everything else keeps the original
@@ -1132,7 +1140,7 @@ class RssSubscribeSmart(_PluginBase):
                     if (download_mode and mediainfo.type == MediaType.TV
                             and media_identity(mediainfo)[0] == 'themoviedb'):
                         season_reason = download_season_reason(mediainfo, meta, [title])
-                        if season_reason:
+                        if season_reason and not (year_pending and native is not None):
                             logger.warning(f'RSS_SEASON_MAPPING_DEFER {title}: {season_reason}；不取种、不提交，不写成功历史')
                             continue
                     if (not download_mode and mediainfo.type == MediaType.TV
@@ -1209,12 +1217,26 @@ class RssSubscribeSmart(_PluginBase):
                         # 网络取种/身份查询不占提交锁；此处预检不是最终判重。
                         native.tasks = None
                         native.history.clear()
-                        if not identity_pending and not native.needed(mediainfo, meta, media_exists_cached(mediainfo)):
+                        if not identity_pending and not year_pending and not native.needed(mediainfo, meta, media_exists_cached(mediainfo)):
                             continue
+                        if year_pending:
+                            now = time.monotonic()
+                            if year_probe_count >= 2 or (year_probe_started is not None
+                                                        and now - year_probe_started >= 30):
+                                logger.info(f'RSS_YEAR_PROBE_BUDGET {title}: 本轮年份季核验预算用尽，暂缓；不提交')
+                                continue
+                            if year_probe_started is None:
+                                year_probe_started = now
+                            year_probe_count += 1
+                            logger.info(f'RSS_YEAR_PROBE {title}: 仅获取文件列表核验，沿用缓存及站点等待，不提交视频下载')
                         payload = native.fetch(torrentinfo, result.get('_source_feed_url', ''))
                         if payload is None:
                             continue
                         torrent_content, torrent_files, torrent_hash = payload
+                        if year_pending:
+                            logger.warning(f'RSS_SEASON_MAPPING_DEFER {title}: 已获取或复用种子文件列表（{len(torrent_files or [])}项）；'
+                                           '尚无可靠TMDB映射及宿主整理传递保证，不提交、不写成功历史')
+                            continue
                         if (mediainfo.type == MediaType.MOVIE
                                 and media_identity(mediainfo)[0] == 'themoviedb'):
                             verified, blocked = identity_reviewer.review_files(mediainfo, torrent_files, description)

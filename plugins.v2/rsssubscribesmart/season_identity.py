@@ -109,6 +109,13 @@ def mismatch_reason(mediainfo: Any, season: Optional[int],
             f"且 {year} 年首播不可能有第 {season} 季")
 
 
+def year_season(source: Any) -> Optional[int]:
+    """Read the full source token without the host's three-digit truncation."""
+    match = re.search(r'(?i)(?<![a-z0-9])S((?:19|20)\d{2})(?=E\d|[^a-z0-9]|$)',
+                      str(source or ''))
+    return int(match[1]) if match else None
+
+
 def download_season_reason(mediainfo: Any, meta: Any, sources=(),
                            current_year: Optional[int] = None) -> Optional[str]:
     """Submission gate, separate from optional same-name identity repair.
@@ -119,10 +126,9 @@ def download_season_reason(mediainfo: Any, meta: Any, sources=(),
     """
     year = current_year or datetime.date.today().year
     for source in sources:
-        match = re.search(r'(?i)(?<![a-z0-9])S((?:19|20)\d{2})(?=E\d|[^a-z0-9]|$)',
-                          str(source or ''))
-        if match:
-            return (f'原始资源使用年份季 S{match[1]}，尚无经过核实的 TMDB 季集映射；'
+        source_year = year_season(source)
+        if source_year:
+            return (f'原始资源使用年份季 S{source_year}，尚无经过核实的 TMDB 季集映射；'
                     '不沿用截断季号，也不猜测年份偏移')
     seasons = set(getattr(meta, 'season_list', None) or [])
     seasons.add(getattr(meta, 'begin_season', None))
